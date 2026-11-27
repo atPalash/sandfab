@@ -1,16 +1,18 @@
 import asyncio
+import base64
 import errno
 import json
 import os
 import re
+import secrets
 import signal
 import time
 import uuid
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 BASE_DIR = Path(__file__).parent
@@ -599,6 +601,26 @@ def create_run(pipeline: Pipeline) -> dict:
 
 
 app = FastAPI(title="Factory")
+FACTORY_PASSWORD = os.environ.get("FACTORY_PASSWORD", "")
+
+
+def password_ok(authorization: str) -> bool:
+    scheme, _, encoded = authorization.partition(" ")
+    if scheme.lower() != "basic":
+        return False
+    try:
+        _, _, password = base64.b64decode(encoded, validate=True).decode().partition(":")
+    except ValueError:
+        return False
+    return secrets.compare_digest(password.encode(), FACTORY_PASSWORD.encode())
+
+
+@app.middleware("http")
+async def require_password(request: Request, call_next):
+    # HTTP Basic auth (any username) when FACTORY_PASSWORD is set.
+    if FACTORY_PASSWORD and not password_ok(request.headers.get("authorization", "")):
+        return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Factory"'})
+    return await call_next(request)
 
 
 @app.get("/")
@@ -767,4 +789,4 @@ async def retry_stage(rid: str, si: int) -> dict:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("PORT", 8765)))
+    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8765)))

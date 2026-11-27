@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from pathlib import Path
 import json
 import tempfile
@@ -480,3 +481,27 @@ class WaitingRunTests(unittest.IsolatedAsyncioTestCase):
                 await app.approve_waiting_job(run["id"], 0, 0)
 
         self.assertEqual(error.exception.status_code, 409)
+
+
+class PasswordTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def basic(credentials: str) -> str:
+        return "Basic " + base64.b64encode(credentials.encode()).decode()
+
+    async def request(self, authorization: str | None) -> int:
+        headers = [(b"authorization", authorization.encode())] if authorization else []
+        request = app.Request({"type": "http", "method": "GET", "path": "/", "headers": headers})
+        call_next = AsyncMock(return_value=app.Response(status_code=200))
+        response = await app.require_password(request, call_next)
+        return response.status_code
+
+    async def test_password_required_when_set(self):
+        with patch.object(app, "FACTORY_PASSWORD", "secret"):
+            self.assertEqual(await self.request(None), 401)
+            self.assertEqual(await self.request(self.basic("anyone:wrong")), 401)
+            self.assertEqual(await self.request("Basic not-base64!"), 401)
+            self.assertEqual(await self.request(self.basic("anyone:secret")), 200)
+
+    async def test_open_when_password_unset(self):
+        with patch.object(app, "FACTORY_PASSWORD", ""):
+            self.assertEqual(await self.request(None), 200)

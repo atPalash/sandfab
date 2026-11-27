@@ -18,8 +18,10 @@ Copilot job prompts can invoke skills with `/skill <name> <task>` (or the shorth
 ## Usage
 
 ```
-python app.py                # serves http://127.0.0.1:8000 (override with PORT)
+python app.py                # serves http://127.0.0.1:8765 (override with PORT; HOST=0.0.0.0 to listen on all interfaces)
 ```
+
+Set `FACTORY_PASSWORD` to require HTTP Basic auth (any username, that password) for the UI and API.
 
 Create and edit pipelines in the browser, then press **Run**. Pipelines are stored in `pipelines.json`; runs are stored under `runs/`. Each run gets its own folder unless the pipeline sets a working directory.
 
