@@ -10,10 +10,13 @@
 #     image: sandfab:latest
 #     user: "1000:1000"
 #     container_name: sandfab
-#     network_mode: host
 #     userns_mode: keep-id:uid=1000,gid=1000
 #     shm_size: 2g
-#     command: sandfab start   # image default: VNC desktop + factory
+#     # Private network; sandfab.sh publishes the first free host port pair in 8000-9000
+#     ports:
+#       - "8000:8000"   # factory web UI
+#       - "8001:8001"   # web terminal
+#     command: sandfab start   # image default: factory web UI + web terminal
 #     cap_drop:
 #       - SYS_ADMIN
 #       - SYS_MODULE
@@ -29,9 +32,7 @@
 #       - ${SSH_AUTH_SOCK}:/run/ssh-agent.sock
 #     environment:
 #       - SSH_AUTH_SOCK=/run/ssh-agent.sock
-#       - NOVNC_PORT=${NOVNC_PORT:-6080}
-#       - FACTORY_PORT=${FACTORY_PORT:-8765}
-#       - VNC_DISPLAY=${VNC_DISPLAY:-1}
+#       - SANDFAB_PASSWORD=${SANDFAB_PASSWORD:-gehealthcare}
 #
 # volumes:
 #   sandfab-home:

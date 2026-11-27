@@ -3,7 +3,7 @@ FROM ubuntu:22.04
 # Build arguments
 ARG DEBIAN_FRONTEND=noninteractive
 
-# Install general dev tooling + VNC
+# Install general dev tooling + web terminal
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
@@ -27,8 +27,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     locales \
     net-tools \
     ninja-build \
-    novnc \
-    openbox \
     openjdk-17-jdk \
     openssh-client \
     pylint \
@@ -38,14 +36,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ripgrep \
     socat \
     sudo \
-    tigervnc-standalone-server \
-    tigervnc-tools \
+    ttyd \
     unzip \
     vim \
-    websockify \
     wget \
-    xfonts-base \
-    xterm \
     xz-utils \
     zstd \
     && apt-get clean \
@@ -93,8 +87,8 @@ RUN groupadd -g 1000 sandfab \
     && useradd -u 1000 -g 1000 -m -s /bin/bash sandfab \
     && echo "sandfab ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
-# Baked into the (writable, container-only) home volume on first start
-COPY --chown=1000:1000 factory /home/sandfab/factory
+# Factory code; `sandfab start` syncs it into ~/factory, keeping pipelines.json and runs/
+COPY factory /opt/factory
 RUN mkdir -p /home/sandfab/work && chown 1000:1000 /home/sandfab/work
 
 # Set working directory to user home
