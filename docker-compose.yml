@@ -1,0 +1,38 @@
+# Reference only: readable summary of how ./sandfab.sh runs the container.
+# Not used to run anything; sandfab.sh is the source of truth.
+# (SSH agent mount is conditional in sandfab.sh; compose cannot express that.)
+#
+# services:
+#   sandfab:
+#     build:
+#       context: .
+#       dockerfile: Dockerfile
+#     image: sandfab:latest
+#     user: "1000:1000"
+#     container_name: sandfab
+#     userns_mode: keep-id:uid=1000,gid=1000
+#     shm_size: 2g
+#     # Private network; sandfab.sh publishes the first free host port pair in 8000-9000
+#     ports:
+#       - "8000:8000"   # factory web UI
+#       - "8001:8001"   # web terminal
+#     command: sandfab start   # image default: factory web UI + web terminal
+#     cap_drop:
+#       - SYS_ADMIN
+#       - SYS_MODULE
+#       - SYS_PTRACE
+#       - DAC_READ_SEARCH
+#     volumes:
+#       # Read-only host dir. Must not contain other mounts: :ro is not recursive,
+#       # so submounts (e.g. /home under /) would stay writable.
+#       - ${HOST_READ_DIR:-$PWD}:/host:ro
+#       # Writable home in a podman volume (persists across down/up; deleted by reset)
+#       - sandfab-home:/home/sandfab
+#       # Only if an SSH agent is running:
+#       - ${SSH_AUTH_SOCK}:/run/ssh-agent.sock
+#     environment:
+#       - SSH_AUTH_SOCK=/run/ssh-agent.sock
+#       - SANDFAB_PASSWORD=${SANDFAB_PASSWORD:-gehealthcare}
+#
+# volumes:
+#   sandfab-home:
