@@ -571,6 +571,11 @@
                     <button data-add-job="${si}">Add job</button>
                     <button class="danger" data-remove-stage="${si}">Remove stage</button>
                   </div>
+                  <div class="editor-actions">
+                    <button data-move-stage="${si},-1" title="Move stage left" ${si === 0 ? "disabled" : ""}>&larr;</button>
+                    <button data-move-stage="${si},1" title="Move stage right" ${si === draft.stages.length - 1 ? "disabled" : ""}>&rarr;</button>
+                    <button data-insert-stage="${si + 1}" title="Insert a new stage after this one">Insert stage after</button>
+                  </div>
                 </div>`).join("")}
             </div>
             <p><button id="add-stage">Add stage</button></p>
@@ -649,8 +654,19 @@
         draft.stages.splice(+el.dataset.removeStage, 1);
         renderEditor();
       });
+      const newStage = () => ({ name: "stage", jobs: [{ name: "job", type: "terminal", terminal: "echo done" }] });
+      app.querySelectorAll("[data-insert-stage]").forEach(el => el.onclick = () => {
+        draft.stages.splice(+el.dataset.insertStage, 0, newStage());
+        renderEditor();
+      });
+      app.querySelectorAll("[data-move-stage]").forEach(el => el.onclick = () => {
+        const [si, step] = el.dataset.moveStage.split(",").map(Number);
+        const [stage] = draft.stages.splice(si, 1);
+        draft.stages.splice(si + step, 0, stage);
+        renderEditor();
+      });
       app.querySelector("#add-stage").onclick = () => {
-        draft.stages.push({ name: "stage", jobs: [{ name: "job", type: "terminal", terminal: "echo done" }] });
+        draft.stages.push(newStage());
         renderEditor();
       };
       app.querySelector("#save").onclick = async () => {
