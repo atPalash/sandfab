@@ -16,8 +16,9 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 BASE_DIR = Path(__file__).parent
-DATA_FILE = BASE_DIR / "pipelines.json"
-RUNS_DIR = BASE_DIR / "runs"
+DATA_DIR = Path(os.environ.get("FACTORY_DATA_DIR") or BASE_DIR).expanduser()
+DATA_FILE = DATA_DIR / "pipelines.json"
+RUNS_DIR = DATA_DIR / "runs"
 COPILOT_CMD = os.environ.get("COPILOT_CMD", "copilot")
 COPILOT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
 COPILOT_HOME = Path(os.environ.get("COPILOT_HOME", Path.home() / ".copilot"))
@@ -107,6 +108,7 @@ def load_pipelines() -> dict[str, Pipeline]:
 
 
 def save_pipelines() -> None:
+    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
     DATA_FILE.write_text(json.dumps([p.model_dump() for p in PIPELINES.values()], indent=2))
 
 

@@ -87,7 +87,7 @@ RUN groupadd -g 1000 sandfab \
     && useradd -u 1000 -g 1000 -m -s /bin/bash sandfab \
     && echo "sandfab ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
 
-# Factory code; `sandfab start` syncs it into ~/factory, keeping pipelines.json and runs/
+# Factory code (read-only); its data (pipelines.json, runs/) goes to ~/factory
 COPY factory /opt/factory
 RUN mkdir -p /home/sandfab/work && chown 1000:1000 /home/sandfab/work
 

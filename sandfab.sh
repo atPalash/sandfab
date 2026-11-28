@@ -114,16 +114,10 @@ reset() {
 
 # --- inside the container ---
 
-# Refresh the factory code from the image; user data (pipelines.json, runs/) is kept.
-sync_factory() {
-    mkdir -p "$HOME/factory"
-    tar -C /opt/factory --exclude=./pipelines.json --exclude=./runs -cf - . | tar -C "$HOME/factory" -xf -
-    [ -e "$HOME/factory/pipelines.json" ] || cp /opt/factory/pipelines.json "$HOME/factory/"
-}
-
 start_factory() {
-    (cd "$HOME/factory" && HOST=0.0.0.0 PORT="$FACTORY_PORT" FACTORY_PASSWORD="$SANDFAB_PASSWORD" \
-        exec python app.py) >"$LOG_DIR/factory.log" 2>&1 &
+    # Code runs from the image; pipelines.json and runs/ live in the home volume.
+    (cd /opt/factory && HOST=0.0.0.0 PORT="$FACTORY_PORT" FACTORY_PASSWORD="$SANDFAB_PASSWORD" \
+        FACTORY_DATA_DIR="$HOME/factory" PYTHONDONTWRITEBYTECODE=1 exec python app.py) >"$LOG_DIR/factory.log" 2>&1 &
 }
 
 start_terminal() {
@@ -137,8 +131,10 @@ start_terminal() {
 start() {
     LOG_DIR="$HOME/.local/state/sandfab"
     mkdir -p "$LOG_DIR" "$HOME/work"
+    local git_completion=/usr/share/bash-completion/completions/git
+    grep -qsF "$git_completion" "$HOME/.bashrc" ||
+        echo "[ -f $git_completion ] && . $git_completion" >>"$HOME/.bashrc"
     trap 'kill $(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
-    sync_factory
     start_factory
     start_terminal
     sleep infinity &

@@ -22,6 +22,7 @@ python app.py                # serves http://127.0.0.1:8765 (override with PORT;
 ```
 
 Set `FACTORY_PASSWORD` to require HTTP Basic auth (any username, that password) for the UI and API.
+Set `FACTORY_DATA_DIR` to store `pipelines.json` and `runs/` outside the code directory (default: next to `app.py`).
 
 Create and edit pipelines in the browser, then press **Run**. Pipelines are stored in `pipelines.json`; runs are stored under `runs/`. Each run gets its own folder unless the pipeline sets a working directory.
 

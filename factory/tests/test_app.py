@@ -2,6 +2,9 @@ import asyncio
 import base64
 from pathlib import Path
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -505,3 +508,21 @@ class PasswordTests(unittest.IsolatedAsyncioTestCase):
     async def test_open_when_password_unset(self):
         with patch.object(app, "FACTORY_PASSWORD", ""):
             self.assertEqual(await self.request(None), 200)
+
+
+class DataDirTests(unittest.TestCase):
+    def test_data_dir_env_moves_pipelines_and_runs(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            script = "import app; print(app.DATA_FILE); print(app.RUNS_DIR)"
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=Path(app.__file__).parent,
+                env={**os.environ, "FACTORY_DATA_DIR": data_dir},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(
+                result.stdout.split(),
+                [str(Path(data_dir) / "pipelines.json"), str(Path(data_dir) / "runs")],
+            )
