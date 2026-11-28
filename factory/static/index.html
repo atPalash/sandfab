@@ -182,6 +182,20 @@
 
     window.addEventListener("resize", drawPipelineConnectors);
 
+    // navigator.clipboard only exists on HTTPS or localhost; fall back for plain HTTP.
+    async function copyText(text) {
+      if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.append(area);
+      area.select();
+      const copied = document.execCommand("copy");
+      area.remove();
+      if (!copied) throw new Error("copy command was rejected");
+    }
+
     async function api(method, url, body) {
       const response = await fetch(url, {
         method,
@@ -397,14 +411,12 @@
           alert(`Could not approve job: ${error.message}`);
         }
       });
-      document.getElementById("copy-session-command")?.addEventListener("click", async event => {
+      document.getElementById("copy-session-command")?.addEventListener("click", event => {
         const command = `copilot --resume=${event.target.dataset.sessionId}`;
-        try {
-          await navigator.clipboard.writeText(command);
-          event.target.textContent = "Copied";
-        } catch (error) {
-          alert(`Could not copy CLI command: ${error.message}`);
-        }
+        copyText(command).then(
+          () => { event.target.textContent = "Copied"; },
+          () => prompt("Copy this command:", command)
+        );
       });
       app.querySelectorAll("[data-retry]").forEach(button => button.onclick = async () => {
         if (!confirm("Rerun this stage and later stages in the same pipeline?")) return;
