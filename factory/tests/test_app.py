@@ -219,12 +219,45 @@ class CopilotCommandDiscoveryTests(unittest.TestCase):
             personal_skill.write_text("---\nname: personal-skill\n---\n")
             home.mkdir(exist_ok=True)
 
-            with patch("app.Path.home", return_value=home):
+            with (
+                patch("app.Path.home", return_value=home),
+                patch.object(app, "COPILOT_HOME", home / ".copilot"),
+            ):
                 commands = app.discover_copilot_commands(str(workdir))
 
         self.assertIn("project-skill", commands["skills"])
         self.assertIn("personal-skill", commands["skills"])
         self.assertIn("reviewer", commands["agents"])
+
+    def test_discovers_plugin_commands(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            copilot_home = Path(temp_dir)
+            plugins = copilot_home / "installed-plugins" / "market"
+            files = {
+                # default layout
+                "tools/plugin.json": '{"name": "tools"}',
+                "tools/skills/deploy/SKILL.md": "---\nname: deploy\n---\n",
+                "tools/agents/planner.agent.md": "",
+                # Agent Plugins 1.0 agent location
+                "tools/com.github.copilot/agents/tester.md": "",
+                # legacy manifest location with custom skill path
+                "legacy/.github/plugin/plugin.json": '{"name": "legacy", "skills": ["extra/"]}',
+                "legacy/extra/lint/SKILL.md": "",
+                "legacy/skills/ignored/SKILL.md": "",
+                # manifest listing individual skill folders
+                "claude/.claude-plugin/plugin.json": '{"name": "claude", "skills": ["./skills/eng/tdd"]}',
+                "claude/skills/eng/tdd/SKILL.md": "---\nname: tdd\n---\n",
+            }
+            for name, content in files.items():
+                path = plugins / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+
+            with patch.object(app, "COPILOT_HOME", copilot_home):
+                commands = app.discover_copilot_commands()
+
+        self.assertEqual(commands["skills"], ["deploy", "lint", "tdd"])
+        self.assertEqual(commands["agents"], ["planner", "tester"])
 
 
 class WaitingRunTests(unittest.IsolatedAsyncioTestCase):

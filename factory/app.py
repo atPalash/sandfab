@@ -117,13 +117,52 @@ def command_name(path: Path) -> str:
         name = re.search(r"^name:\s*[\"']?([^\"'\n]+)", frontmatter.group(1), re.MULTILINE)
         if name:
             return name.group(1).strip()
-    return path.parent.name if path.name == "SKILL.md" else path.stem
+    if path.name == "SKILL.md":
+        return path.parent.name
+    return path.name.removesuffix(".md").removesuffix(".agent")
+
+
+def manifest_paths(root: Path, manifest: dict, key: str, defaults: list[str]) -> list[Path]:
+    value = manifest.get(key)
+    paths = [value] if isinstance(value, str) else value if isinstance(value, list) else defaults
+    return [root / p for p in paths if isinstance(p, str)]
+
+
+def plugin_roots(copilot_home: Path) -> tuple[list[Path], list[Path]]:
+    """Skill and agent directories of plugins installed under ~/.copilot/installed-plugins."""
+    skill_roots: list[Path] = []
+    agent_roots: list[Path] = []
+    for manifest_file in (copilot_home / "installed-plugins").rglob("plugin.json"):
+        root = manifest_file.parent
+        # Legacy manifests may live in .github/plugin/ or .claude-plugin/.
+        if root.name == "plugin" and root.parent.name == ".github":
+            root = root.parent.parent
+        elif root.name == ".claude-plugin":
+            root = root.parent
+        try:
+            manifest = json.loads(manifest_file.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        skill_roots += manifest_paths(root, manifest, "skills", ["skills"])
+        agent_roots += manifest_paths(root, manifest, "agents", ["agents", "com.github.copilot/agents"])
+    return skill_roots, agent_roots
+
+
+def skill_files(root: Path) -> list[Path]:
+    """SKILL.md files in a folder of skills, or of a single skill folder (as plugin manifests list)."""
+    own = root / "SKILL.md"
+    return [own] if own.is_file() else list(root.glob("*/SKILL.md"))
 
 
 def discover_copilot_commands(workdir: str = "") -> dict[str, list[str]]:
     home = Path.home()
-    skill_roots = [home / ".copilot" / "skills", home / ".agents" / "skills"]
-    agent_roots = [home / ".copilot" / "agents"]
+    skill_roots = [COPILOT_HOME / "skills", home / ".agents" / "skills"]
+    agent_roots = [COPILOT_HOME / "agents"]
+    plugin_skills, plugin_agents = plugin_roots(COPILOT_HOME)
+    skill_roots += plugin_skills
+    agent_roots += plugin_agents
     if workdir:
         root = Path(workdir).expanduser()
         skill_roots.extend(root / path for path in (".github/skills", ".agents/skills", ".claude/skills"))
@@ -133,7 +172,7 @@ def discover_copilot_commands(workdir: str = "") -> dict[str, list[str]]:
         command_name(path)
         for root in skill_roots
         if root.is_dir()
-        for path in root.glob("*/SKILL.md")
+        for path in skill_files(root)
     }
     agents = {
         command_name(path)
