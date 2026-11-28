@@ -188,6 +188,11 @@ class JobValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             app.Job(name="shell", type="terminal")
 
+    def test_terminal_job_drops_leftover_timeout(self):
+        job = app.Job(name="shell", type="terminal", terminal="echo done", timeout_minutes=5)
+
+        self.assertIsNone(job.timeout_minutes)
+
     def test_terminal_job_rejects_old_command_field(self):
         with self.assertRaises(ValueError):
             app.Job(name="shell", type="terminal", command="echo done")

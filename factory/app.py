@@ -67,10 +67,8 @@ class Job(BaseModel):
         if self.type == "terminal":
             if not self.terminal.strip():
                 raise ValueError(f"terminal job '{self.name}' needs a command")
-            if self.timeout_minutes is not None:
-                raise ValueError(
-                    f"terminal job '{self.name}' cannot have a timeout"
-                )
+            # Left over when a copilot job is switched to terminal; it has no meaning here.
+            self.timeout_minutes = None
         return self
 
 

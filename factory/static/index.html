@@ -579,6 +579,7 @@
         const job = draft.stages[si].jobs[ji];
         job.type = e.target.value;
         if (job.type === "copilot" && !job.timeout_minutes) job.timeout_minutes = 5;
+        if (job.type === "terminal") delete job.timeout_minutes;
         renderEditor();
       });
       app.querySelectorAll("[data-timeout]").forEach(el => el.oninput = e => {
@@ -644,6 +645,15 @@
         const invalidTimeout = app.querySelector("[data-timeout]:invalid");
         if (invalidTimeout) {
           invalidTimeout.reportValidity();
+          return;
+        }
+        const emptyInput = [...app.querySelectorAll("[data-prompt], [data-terminal]")]
+          .find(el => !el.value.trim());
+        if (emptyInput) {
+          emptyInput.setCustomValidity(emptyInput.matches("[data-prompt]")
+            ? "Enter a Copilot prompt" : "Enter a command");
+          emptyInput.reportValidity();
+          emptyInput.addEventListener("input", () => emptyInput.setCustomValidity(""), { once: true });
           return;
         }
         try {
