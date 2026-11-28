@@ -9,7 +9,7 @@ pip install -r requirements.txt
 ```
 
 Requires Python 3 with the packages above and, for `copilot` jobs, the Copilot CLI on `PATH` (or set `COPILOT_CMD`).
-Copilot jobs select the OpenRouter model `deepseek/deepseek-v4.1-flash-1017`; configure the CLI's OpenRouter provider credentials before running them. OpenRouter charges for usage.
+Copilot jobs use the model configured in Copilot CLI (pick it with `/model` in an interactive session). Set `COPILOT_MODEL` to force a specific model for all jobs.
 Copilot calls that exit unsuccessfully or omit a required status are retried up to 3 times (4 calls total); an explicit `STATUS: REJECTED` is not retried. Copilot is also instructed to stop after 3 failed tool retries within a call, but that instruction is advisory.
 Copilot can pause for clarification by ending with `STATUS: WAIT - <question>`. Copy the displayed CLI command and answer in that Copilot CLI session; its messages appear in the waiting job log. The run view enables **Approve** after a new user message, and only continues the pipeline when that button is clicked.
 

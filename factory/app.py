@@ -20,7 +20,8 @@ DATA_DIR = Path(os.environ.get("FACTORY_DATA_DIR") or BASE_DIR).expanduser()
 DATA_FILE = DATA_DIR / "pipelines.json"
 RUNS_DIR = DATA_DIR / "runs"
 COPILOT_CMD = os.environ.get("COPILOT_CMD", "copilot")
-COPILOT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+# Empty: use the model configured in Copilot CLI (/model); set to force one.
+COPILOT_MODEL = os.environ.get("COPILOT_MODEL", "").strip()
 COPILOT_HOME = Path(os.environ.get("COPILOT_HOME", Path.home() / ".copilot"))
 MAX_COPILOT_RETRIES = 3
 TERMINAL = {"success", "failed", "canceled"}
@@ -448,8 +449,7 @@ async def run_job(run: dict, job: dict, context: str, outputs: dict[str, str]) -
                 COPILOT_CMD,
                 *command_args,
                 f"{session_option}={session_id}",
-                "--model",
-                COPILOT_MODEL,
+                *(["--model", COPILOT_MODEL] if COPILOT_MODEL else []),
                 "-p",
                 prompt,
                 "--allow-all-tools",

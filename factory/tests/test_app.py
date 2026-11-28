@@ -126,6 +126,23 @@ class CopilotRetryTests(unittest.IsolatedAsyncioTestCase):
         argv = create_process.await_args.args
         self.assertIn(f"--session-id={job['copilot_session_id']}", argv)
 
+    async def run_copilot_argv(self, model: str) -> tuple:
+        run = {"id": "test-model", "workdir": tempfile.gettempdir(), "status": "running"}
+        create_process = AsyncMock(return_value=FakeProcess("STATUS: APPROVED\n", 0))
+        self.addCleanup(app.RUN_PROCS.pop, run["id"], None)
+        with (
+            patch("app.asyncio.create_subprocess_exec", create_process),
+            patch.object(app, "COPILOT_MODEL", model),
+        ):
+            await app.run_job(run, make_job(), "", {})
+        return create_process.await_args.args
+
+    async def test_uses_cli_default_model_when_unset(self):
+        self.assertNotIn("--model", await self.run_copilot_argv(""))
+
+    async def test_forces_configured_model(self):
+        argv = await self.run_copilot_argv("gpt-x")
+        self.assertEqual(argv[argv.index("--model") + 1], "gpt-x")
 
 class TerminalCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_runs_terminal_command_in_pipeline_workdir(self):
