@@ -117,6 +117,9 @@
     let selectedJob;
     let selectedLogKey;
     let followLogTail = true;
+    // Pressed on the pipeline graph (e.g. dragging its scrollbar): hold auto-refresh.
+    let graphPointerDown = false;
+    window.addEventListener("pointerup", () => { graphPointerDown = false; });
     let copilotCommands = { skills: [], agents: [] };
     let commandRequest = 0;
     const terminalStatuses = ["success", "failed", "canceled"];
@@ -303,6 +306,12 @@
       try { run = await api("GET", `/api/runs/${id}`); }
       catch (error) { app.innerHTML = `<p class="error">${esc(error.message)}</p>`; return; }
       if (location.hash !== `#/run/${id}`) return;
+      if (graphPointerDown && selectedRunId === id) {
+        timer = setTimeout(() => showRun(id), 1000);
+        return;
+      }
+      const oldGraph = selectedRunId === id ? app.querySelector(".pipeline-graph") : null;
+      const graphScroll = oldGraph ? [oldGraph.scrollLeft, oldGraph.scrollTop] : [0, 0];
       if (selectedRunId !== id) {
         selectedRunId = id;
         selectedJob = null;
@@ -390,6 +399,8 @@
       }
 
       connectorGraph = app.querySelector(".pipeline-graph");
+      [connectorGraph.scrollLeft, connectorGraph.scrollTop] = graphScroll;
+      connectorGraph.addEventListener("pointerdown", () => { graphPointerDown = true; });
       drawPipelineConnectors();
 
       app.querySelectorAll("[data-job]").forEach(button => button.onclick = () => {
