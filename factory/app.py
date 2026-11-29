@@ -129,9 +129,9 @@ def manifest_paths(root: Path, manifest: dict, key: str, defaults: list[str]) ->
     return [root / p for p in paths if isinstance(p, str)]
 
 
-def plugin_roots(copilot_home: Path) -> tuple[list[Path], list[Path]]:
+def plugin_roots(copilot_home: Path) -> tuple[list[tuple[Path, str]], list[Path]]:
     """Skill and agent directories of plugins installed under ~/.copilot/installed-plugins."""
-    skill_roots: list[Path] = []
+    skill_roots: list[tuple[Path, str]] = []
     agent_roots: list[Path] = []
     for manifest_file in (copilot_home / "installed-plugins").rglob("plugin.json"):
         root = manifest_file.parent
@@ -146,7 +146,9 @@ def plugin_roots(copilot_home: Path) -> tuple[list[Path], list[Path]]:
             continue
         if not isinstance(manifest, dict):
             continue
-        skill_roots += manifest_paths(root, manifest, "skills", ["skills"])
+        name = manifest.get("name")
+        prefix = f"{name.strip()}:" if isinstance(name, str) and name.strip() else ""
+        skill_roots.extend((path, prefix) for path in manifest_paths(root, manifest, "skills", ["skills"]))
         agent_roots += manifest_paths(root, manifest, "agents", ["agents", "com.github.copilot/agents"])
     return skill_roots, agent_roots
 
@@ -157,21 +159,32 @@ def skill_files(root: Path) -> list[Path]:
     return [own] if own.is_file() else list(root.glob("*/SKILL.md"))
 
 
-def discover_copilot_commands(workdir: str = "") -> dict[str, list[str]]:
+class SkillSuggestion(BaseModel):
+    name: str
+    path: str
+
+
+class CopilotCommands(BaseModel):
+    skills: list[str]
+    skill_suggestions: list[SkillSuggestion]
+    agents: list[str]
+
+
+def discover_copilot_commands(workdir: str = "") -> CopilotCommands:
     home = Path.home()
-    skill_roots = [COPILOT_HOME / "skills", home / ".agents" / "skills"]
+    skill_roots = [(COPILOT_HOME / "skills", ""), (home / ".agents" / "skills", "")]
     agent_roots = [COPILOT_HOME / "agents"]
     plugin_skills, plugin_agents = plugin_roots(COPILOT_HOME)
     skill_roots += plugin_skills
     agent_roots += plugin_agents
     if workdir:
         root = Path(workdir).expanduser()
-        skill_roots.extend(root / path for path in (".github/skills", ".agents/skills", ".claude/skills"))
+        skill_roots.extend((root / path, "") for path in (".github/skills", ".agents/skills", ".claude/skills"))
         agent_roots.append(root / ".github" / "agents")
 
     skills = {
-        command_name(path)
-        for root in skill_roots
+        (prefix + command_name(path), str(path.absolute()))
+        for root, prefix in skill_roots
         if root.is_dir()
         for path in skill_files(root)
     }
@@ -181,10 +194,15 @@ def discover_copilot_commands(workdir: str = "") -> dict[str, list[str]]:
         if root.is_dir()
         for path in root.glob("*.md")
     }
-    return {
-        "skills": sorted(skills, key=str.casefold),
-        "agents": sorted(agents, key=str.casefold),
-    }
+    suggestions = [
+        SkillSuggestion(name=name, path=path)
+        for name, path in sorted(skills, key=lambda skill: (skill[0].casefold(), skill))
+    ]
+    return CopilotCommands(
+        skills=list(dict.fromkeys(skill.name for skill in suggestions)),
+        skill_suggestions=suggestions,
+        agents=sorted(agents, key=str.casefold),
+    )
 
 
 def save_run(run: dict) -> None:
@@ -664,7 +682,7 @@ async def require_password(request: Request, call_next):
 
 @app.get("/")
 def index():
-    return FileResponse(BASE_DIR / "static" / "index.html")
+    return FileResponse(BASE_DIR / "static" / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/pipelines")
@@ -673,7 +691,7 @@ def list_pipelines() -> list[Pipeline]:
 
 
 @app.get("/api/copilot-commands")
-def list_copilot_commands(workdir: str = "") -> dict[str, list[str]]:
+def list_copilot_commands(workdir: str = "") -> CopilotCommands:
     return discover_copilot_commands(workdir.strip())
 
 

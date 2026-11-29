@@ -180,6 +180,12 @@ class CopilotPromptTests(unittest.TestCase):
         self.assertEqual(args, [])
         self.assertEqual(prompt, "Use the /code-review skill to complete this task:\nreview this diff")
 
+    def test_explicit_skill_command_preserves_plugin_namespace(self):
+        args, prompt = app.parse_copilot_prompt("/skill tools:deploy prepare a draft")
+
+        self.assertEqual(args, [])
+        self.assertEqual(prompt, "Use the /tools:deploy skill to complete this task:\nprepare a draft")
+
     def test_agent_command_selects_cli_agent(self):
         args, prompt = app.parse_copilot_prompt("/agent reviewer inspect the changes")
 
@@ -240,10 +246,13 @@ class CopilotCommandDiscoveryTests(unittest.TestCase):
                 patch("app.Path.home", return_value=home),
                 patch.object(app, "COPILOT_HOME", home / ".copilot"),
             ):
-                commands = app.discover_copilot_commands(str(workdir))
+                commands = app.list_copilot_commands(str(workdir)).model_dump()
 
-        self.assertIn("project-skill", commands["skills"])
-        self.assertIn("personal-skill", commands["skills"])
+        self.assertEqual(commands["skills"], ["personal-skill", "project-skill"])
+        self.assertEqual(commands["skill_suggestions"], [
+            {"name": "personal-skill", "path": str(personal_skill)},
+            {"name": "project-skill", "path": str(skill_file)},
+        ])
         self.assertIn("reviewer", commands["agents"])
 
     def test_discovers_plugin_commands(self):
@@ -254,6 +263,8 @@ class CopilotCommandDiscoveryTests(unittest.TestCase):
                 # default layout
                 "tools/plugin.json": '{"name": "tools"}',
                 "tools/skills/deploy/SKILL.md": "---\nname: deploy\n---\n",
+                "other-folder/plugin.json": '{"name": "other"}',
+                "other-folder/skills/deploy/SKILL.md": "",
                 "tools/agents/planner.agent.md": "",
                 # Agent Plugins 1.0 agent location
                 "tools/com.github.copilot/agents/tester.md": "",
@@ -270,10 +281,19 @@ class CopilotCommandDiscoveryTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content)
 
-            with patch.object(app, "COPILOT_HOME", copilot_home):
-                commands = app.discover_copilot_commands()
+            with (
+                patch("app.Path.home", return_value=copilot_home),
+                patch.object(app, "COPILOT_HOME", copilot_home),
+            ):
+                commands = app.list_copilot_commands().model_dump()
 
-        self.assertEqual(commands["skills"], ["deploy", "lint", "tdd"])
+        self.assertEqual(commands["skills"], ["claude:tdd", "legacy:lint", "other:deploy", "tools:deploy"])
+        self.assertEqual(commands["skill_suggestions"], [
+            {"name": "claude:tdd", "path": str(plugins / "claude/skills/eng/tdd/SKILL.md")},
+            {"name": "legacy:lint", "path": str(plugins / "legacy/extra/lint/SKILL.md")},
+            {"name": "other:deploy", "path": str(plugins / "other-folder/skills/deploy/SKILL.md")},
+            {"name": "tools:deploy", "path": str(plugins / "tools/skills/deploy/SKILL.md")},
+        ])
         self.assertEqual(commands["agents"], ["planner", "tester"])
 
 

@@ -96,6 +96,7 @@
     .command-suggestion + .command-suggestion { border-top: 1px solid #f0f0f0; }
     .command-suggestion.active, .command-suggestion:hover { background: #f0f6fc; }
     .command-suggestion small { color: var(--muted); }
+    .command-suggestion .skill-source { display: block; overflow-wrap: anywhere; }
     .editor-actions { margin-top: 10px; display: flex; gap: 6px; }
     .field { margin: 10px 0; }
     .field label { display: block; margin-bottom: 5px; font-size: 13px; font-weight: 600; }
@@ -461,8 +462,22 @@
       const workdir = draft?.workdir || "";
       const commands = await api("GET", `/api/copilot-commands?workdir=${encodeURIComponent(workdir)}`);
       if (request !== commandRequest) return;
-      copilotCommands = commands;
+      copilotCommands = {
+        skills: commands.skill_suggestions ?? commands.skills.map(skill =>
+          typeof skill === "string" ? { name: skill } : skill),
+        agents: commands.agents,
+      };
       if (updateEditor) app.querySelectorAll("[data-prompt]").forEach(updatePromptSuggestions);
+    }
+
+    function skillSuggestions(query) {
+      const prefix = query.toLowerCase();
+      return copilotCommands.skills
+        .filter(({ name }) => {
+          const qualified = name.toLowerCase();
+          return qualified.startsWith(prefix) || qualified.slice(qualified.lastIndexOf(":") + 1).startsWith(prefix);
+        })
+        .map(({ name, path }) => ({ type: "skill", name, detail: path || "Skill" }));
     }
 
     function promptSuggestionState(textarea) {
@@ -476,7 +491,7 @@
           items: [
             { type: "command", name: "skill", detail: "Choose a skill" },
             { type: "command", name: "agent", detail: "Choose an agent" },
-            ...copilotCommands.skills.slice(0, 8).map(name => ({ type: "skill", name })),
+            ...skillSuggestions("").slice(0, 8),
           ],
         };
       }
@@ -489,23 +504,19 @@
       }
       if (match) {
         const type = match[1];
-        const names = copilotCommands[type === "skill" ? "skills" : "agents"];
         return {
           end: cursor,
-          items: names
+          items: type === "skill" ? skillSuggestions(query) : copilotCommands.agents
             .filter(name => name.toLowerCase().startsWith(query.toLowerCase()))
-            .map(name => ({ type, name })),
+            .map(name => ({ type: "agent", name })),
         };
       }
 
       match = prefix.match(/^\/([^\s]+)$/);
       if (!match) return null;
-      const shorthandQuery = match[1];
       return {
         end: cursor,
-        items: copilotCommands.skills
-          .filter(name => name.toLowerCase().startsWith(shorthandQuery.toLowerCase()))
-          .map(name => ({ type: "skill", name })),
+        items: skillSuggestions(match[1]),
       };
     }
 
@@ -532,7 +543,9 @@
 
       list.innerHTML = state.items.map((item, index) => `
         <button type="button" class="command-suggestion${index === 0 ? " active" : ""}" role="option" aria-selected="${index === 0}" data-command-index="${index}">
-          <span>/${esc(item.name)}</span><small>${esc(item.detail || (item.type === "agent" ? "Agent" : "Skill"))}</small>
+          ${item.type === "skill"
+            ? `<span>/${esc(item.name)}<small class="skill-source">${esc(item.detail)}</small></span>`
+            : `<span>/${esc(item.name)}</span><small>${esc(item.detail || "Agent")}</small>`}
         </button>`).join("");
       list.hidden = false;
       list.onmousedown = event => event.preventDefault();

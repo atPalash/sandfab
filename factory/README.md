@@ -15,6 +15,8 @@ Copilot can pause for clarification by ending with `STATUS: WAIT - <question>`. 
 
 Copilot job prompts can invoke skills with `/skill <name> <task>` (or the shorthand `/name <task>`). Invoke a custom agent with `/agent <name> <task>`; the runner selects it through Copilot CLI's `--agent` option. Skills and agents must already be available to Copilot CLI from the job's working directory or user configuration. The editor suggests names found in the working directory, `~/.copilot`, and plugins installed with `copilot plugin install`.
 
+Skill suggestions show the source file path. For plugin skills, the editor inserts `/skill <plugin>:<name>` so skills with the same name from different plugins stay distinct. You can search by the short or qualified name. The source path is not saved in the prompt.
+
 ## Usage
 
 ```
