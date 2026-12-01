@@ -1,0 +1,26 @@
+{
+  "id": "FEAT-002",
+  "type": "feat",
+  "description": "PTY and terminal subsystem: sandfab/pty_session.py — the PtySession class owning one job's PTY and child process, with reaping, re-awaitable wait(), the tee-to-console.log read loop, bounded subscriber fan-out, input/resize/signals, and the /proc wait-detection parser. Depends on FEAT-001 (config paths, assert_contained). Everything about one job's process lives here; the engine (FEAT-003) orchestrates many of these.",
+  "status": "pending",
+  "steps": [
+    "Create sandfab/pty_session.py per design 'PTY and terminal subsystem'. class PtySession: pty.openpty(); write the job's script lines to <control>/script.sh; spawn with asyncio.create_subprocess_exec('bash','-e',script_path, stdin/stdout/stderr=slave_fd, cwd=job_data_dir, start_new_session=True, preexec_fn=_make_controlling_tty, env=_job_env(job_data_dir)). _make_controlling_tty does ONLY fcntl.ioctl(0, termios.TIOCSCTTY, 0) and must NOT call setsid (start_new_session already did it; a second setsid raises EPERM). After spawn: close slave_fd in parent, os.set_blocking(master_fd, False). self._proc.pid is the pgid for all killpg calls.",
+    "Implement the one reaping model: self._exited = asyncio.Event(); self.exit_code: int|None = None; self._reaper = asyncio.ensure_future(self._reap()); _reap awaits self._proc.wait(), sets exit_code then _exited; async def wait()->int awaits self._exited.wait() (re-awaitable after cancellation) and returns exit_code. wait() resolves on PROCESS EXIT only, never on PTY EOF.",
+    "Implement the read loop and tee: loop.add_reader(master_fd, self._on_readable); _on_readable does one os.read(master_fd, 65536); on data, in one synchronous no-await stretch, os.write(log_fd, chunk) to console.log (unbuffered) and queue.put_nowait(chunk) to every subscriber; on EOF/OSError remove the reader and close master_fd and log_fd and do nothing else (never resolve wait(), never kill). Only EOF or an explicit close() closes the PTY.",
+    "Implement bounded subscriber fan-out: each subscriber is an asyncio.Queue(maxsize=QUEUE_MAX_CHUNKS) plus a running byte counter; if put_nowait would exceed the chunk cap or QUEUE_MAX_BYTES, mark the subscriber overflowed and drop it (discard its queue, signal its socket to close with 4408); dropping one subscriber never blocks the loop or affects others or the process.",
+    "Implement write(data: bytes) -> os.write(master_fd, data); resize(rows, cols) validating 1<=rows<=1000 and 1<=cols<=1000 (ignore out-of-range) then fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0)); stop()/cont()/kill() via os.killpg(pgid, SIGSTOP|SIGCONT|SIGKILL) each wrapping ProcessLookupError as a no-op; stop() must NOT close master_fd or remove the reader. close() for tree-clear teardown closes the PTY/reader.",
+    "Implement _job_env(job_data_dir) returning HOME=job_data_dir, PWD=job_data_dir, TMPDIR=/tmp, PATH=/usr/local/bin:/usr/bin:/bin:/opt/venv/bin, TERM=xterm-256color.",
+    "Implement wait-detection parser (design 'Wait-detection', finding 3): is_waiting_on_input() reads os.tcgetpgrp(master_fd), lists pids in that group, and for each reads /proc/<pid>/stat and /proc/<pid>/wchan. Parse the state field as state = line.rpartition(')')[2].split()[0] (NOT line.split()[2]). Report waiting when the foreground leader state is 'S' and wchan names a tty read wait (n_tty_read, tty_read, or read_chan). Swallow any missing-file/parse error as 'not waiting'.",
+    "Create tests/test_pty_session.py (unittest IsolatedAsyncioTestCase + TestCase): UNIT — feed synthetic /proc stat strings to the state parser including a comm containing spaces and ')' to prove rpartition(')') reads the right field; test backpressure drops a full/over-byte subscriber and leaves others intact. INTEGRATION (real bash on Linux) — wait() returns the real exit code of a short bash -e script (reaped via the child watcher, not EOF); a backgrounded grandchild holding the slave open does not hang wait(); console.log content matches the streamed bytes; TIOCSWINSZ resize takes effect; start_new_session + TIOCSCTTY spawn succeeds with no EPERM. Use SANDFAB_WORK_ROOT=tmpdir."
+  ],
+  "acceptance_criteria": [
+    "python3 -m pytest tests/test_pty_session.py -q passes all unit and integration tests.",
+    "PtySession.wait() returns the real exit code of a spawned bash -e script and does not hang when a grandchild keeps the slave fd open.",
+    "The /proc state parser returns the correct state for a comm value containing spaces and ')'."
+  ],
+  "verification": [
+    "cd /home/z223050330/dev/sandfab && SANDFAB_WORK_ROOT=$(mktemp -d) python3 -m pytest tests/test_pty_session.py -q"
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}

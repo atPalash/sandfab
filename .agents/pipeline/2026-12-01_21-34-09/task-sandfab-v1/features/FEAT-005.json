@@ -1,0 +1,23 @@
+{
+  "id": "FEAT-005",
+  "type": "chore",
+  "description": "Container image and launcher plus the acceptance-#26 demo definition: Dockerfile (slim ubuntu:22.04 image running Uvicorn), sandfab.sh (single-writable-mount podman launcher derived-but-changed from the prior 406f206 script), and examples/demo.yml (portable stage-to-stage sharing demo). Folds design-review finding 3 (keep the slim image; demo uses shell + python3, not make). Independent of the code FEATs for building, but runs last because it packages them and demos the whole system.",
+  "steps": [
+    "Create Dockerfile (ubuntu:22.04) per design 'Container and filesystem': apt-get install --no-install-recommends python3 python3-venv bash ca-certificates procps; create uid/gid 1000 user sandfab with home /home/sandfab; COPY requirements.txt, create /opt/venv via python3 -m venv and pip install -r requirements.txt into it, put /opt/venv/bin on PATH; COPY sandfab/ /opt/sandfab/; WORKDIR /home/sandfab; USER sandfab; ENV PYTHONDONTWRITEBYTECODE=1; CMD runs python -m uvicorn sandfab.app:app --host 0.0.0.0 --port 8000 (ensure /opt/sandfab is importable, e.g. WORKDIR or PYTHONPATH). Do NOT add make/build-essential (FINDING 3: keep the image slim).",
+    "Create sandfab.sh derived from 406f206:sandfab.sh but changed per design: root --read-only; --tmpfs /tmp:rw,nosuid,nodev,size=256m and --tmpfs /run:rw,nosuid,nodev,size=16m; -v sandfab-work:/home/sandfab/work as the ONLY persistent writable mount; --userns=keep-id:uid=1000,gid=1000 --user 1000:1000; publish a SINGLE port = first free P in [SANDFAB_PORT,9000) mapped P:8000 and print the URL (reuse the prior port_in_use/ss logic, single-port form); -e HOME=/home/sandfab/work; -e PYTHONDONTWRITEBYTECODE=1. Remove: the second ttyd port, ttyd, SANDFAB_PASSWORD, and the /host read-only mount. Keep build/up/shell/down/reset subcommands as appropriate.",
+    "Create examples/demo.yml: a two-stage pipeline (FINDING 3) using only installed tools — stage 'produce' job writes a file into its job dir (e.g. script: ['echo hello > out.txt']) and stage 'consume' job reads it by path from the producer's dir using cat/python3, demonstrating cross-stage sharing (acceptance #10, #26) on the slim image without make."
+  ],
+  "acceptance_criteria": [
+    "bash -n sandfab.sh reports no syntax error.",
+    "python3 -c \"import yaml; yaml.safe_load(open('examples/demo.yml'))\" loads the demo definition.",
+    "podman build -t sandfab:latest . succeeds (needs network for apt/pip; if the sandbox has no network, record the exact build command and the reason in findings for a networked run).",
+    "The Dockerfile package list contains no make/build-essential and the demo definition invokes no make."
+  ],
+  "verification": [
+    "cd /home/z223050330/dev/sandfab && bash -n sandfab.sh",
+    "cd /home/z223050330/dev/sandfab && python3 -c \"import yaml; yaml.safe_load(open('examples/demo.yml'))\"",
+    "cd /home/z223050330/dev/sandfab && podman build -t sandfab:latest . ; echo 'if no network, record command in findings'"
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}

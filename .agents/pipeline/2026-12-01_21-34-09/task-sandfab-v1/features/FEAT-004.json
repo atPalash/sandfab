@@ -1,0 +1,26 @@
+{
+  "id": "FEAT-004",
+  "type": "feat",
+  "description": "Web + CLI layer: sandfab/app.py (FastAPI routes, the per-terminal WebSocket endpoint with all branch logic, Jinja2 templates, static assets incl. vendored xterm.js, startup/reload definition scan) and sandfab/cli.py (thin HTTP client). Folds design-review finding 5. Depends on FEAT-001 through FEAT-003.",
+  "status": "pending",
+  "steps": [
+    "Create sandfab/app.py per design 'Web UI', 'WebSocket terminal protocol', 'CLI', and 'Execution engine'. FastAPI app with Jinja2Templates and a static mount. Startup handler and GET /api/definitions/reload both scan DEFINITIONS_ROOT/*.yml sorted by filename, calling load_pipeline_yaml and register_definition; a bad file is skipped and its filename+error reported, not fatal.",
+    "JSON API: GET /api/pipelines/{name} (run/graph status for polling); POST /api/pipelines/{name}/run?confirm=<bool> using registry.rerun_decision -> 409 'already running' on block, 409 warning body naming the pipeline on warn, clear-tree-then-start on clear (via runner teardown), start on start; POST /api/pipelines/{name}/resume -> runner.resume (409 if not TIMEDOUT). Page routes GET / (index.html: pipelines + status/'not run' + Run + Reload buttons) and GET /pipelines/{name} (pipeline.html: stage/job graph + tabbed terminal panel).",
+    "WebSocket GET /ws/jobs/{pipeline}/{stage}/{job} per design: resolve JobState; if none send {type:error,code:no_job} and close 4404. If job.pty is None: SKIPPED -> send {type:info,code:no_output}, close 4405 (never read console.log); PENDING -> send {type:info,code:pending}, keep open and await job.started raced against teardown, then re-check status (RUNNING -> fall through to live path; SKIPPED -> close 4405; run cleared -> close 4404). Live path (job.pty not None): in ONE synchronous no-await callback capture N = current byte length of console.log AND register a fresh bounded subscriber queue; then read console.log[0:N] and send as replay, then stream queued live chunks. FINDING 5: the PENDING fall-through MUST run this same atomic capture-N stretch, not a hardcoded N=0. RUNNING/WAIT -> stream live + forward inbound frames ({type:input,data:base64}->pty.write capped 64KB; {type:resize,rows,cols}->pty.resize). SUCCESS/FAILED -> replay only, ignore inbound (read-only). TIMEDOUT -> register+replay but accept no input until resumed. Overflow -> close 4408.",
+    "Vendor xterm assets into sandfab/static/vendor/: xterm.js, xterm.css, xterm-addon-fit.js at pinned versions (one-time network fetch from a CDN/npm tarball; files committed so the offline container serves them). Create sandfab/static/app.css and sandfab/static/app.js (status poll ~1s recoloring the graph, xterm wiring, tab manager, fit-addon resize sending a resize frame, 4404/4408 show a closed-terminal notice). Create sandfab/templates/index.html and sandfab/templates/pipeline.html.",
+    "Create sandfab/cli.py: python -m sandfab.cli run <name> [--confirm] | list | resume <name>, a thin client over http://127.0.0.1:8000, exit 0 on success and non-zero on 4xx/5xx printing the API message.",
+    "Create tests/test_app.py (unittest) using Starlette TestClient: the run decision table (409 already-running, 409 warn without confirm, confirm clears+starts), definitions reload reporting a bad file, and the WebSocket branches (4404 unknown job; 4405 skipped job with no console.log and no FileNotFoundError; atomic replay-then-live with no lost/duplicated chunk for a running job; replay-only + inbound ignored for a finished job). Point SANDFAB_WORK_ROOT at a tmp dir."
+  ],
+  "acceptance_criteria": [
+    "python3 -m pytest tests/test_app.py -q passes all tests.",
+    "python3 -c \"import sandfab.app, sandfab.cli\" imports cleanly.",
+    "A WebSocket opened on a SKIPPED job sends a no_output frame and closes 4405 without raising FileNotFoundError; a running job's replay-then-live handoff loses or duplicates no chunk.",
+    "POST run returns 409 when already running, 409 warning without confirm for a finished run, and starts a fresh run with confirm=true."
+  ],
+  "verification": [
+    "cd /home/z223050330/dev/sandfab && SANDFAB_WORK_ROOT=$(mktemp -d) python3 -m pytest tests/test_app.py -q",
+    "cd /home/z223050330/dev/sandfab && python3 -c \"import sandfab.app, sandfab.cli\""
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}

@@ -1,0 +1,28 @@
+{
+  "id": "FEAT-003",
+  "type": "feat",
+  "description": "Execution engine: sandfab/runner.py — the RunState/StageState/JobState dataclasses and the asyncio orchestration (sequencing, parallel jobs within a stage, skip propagation, timeout freeze, resume, per-run directory trees, re-run clear, and the wait-detection poll). Folds design-review findings 1, 2, and 4. Depends on FEAT-001 (states, config, registry) and FEAT-002 (PtySession).",
+  "status": "pending",
+  "steps": [
+    "Create sandfab/runner.py dataclasses per design 'State': JobState(name, stage, script, status, pty: PtySession|None, exit_code, log_path, work_dir, timestamps, started: asyncio.Event); StageState(name, status, jobs); RunState(pipeline_name, status, started_at, timeout_deadline, stages, current_stage_index, task, timer).",
+    "Implement start_stage(stage) IDEMPOTENT: for each job with pty is None, set RUNNING, build its data dir WORK_ROOT/pipeline/<pipeline>/<stage>/<job> and control dir WORK_ROOT/.sandfab/<pipeline>/<stage>/<job> each validated via config.assert_contained, create its PtySession, and set job.started; leave jobs that already hold a live PtySession untouched. Does not await.",
+    "Implement await_stage(stage): await asyncio.gather(*(run_job(j) for j in stage.jobs if j.status not in {SUCCESS,FAILED,SKIPPED})); run_job(job) awaits job.pty.wait(), records exit_code, sets SUCCESS on 0 else FAILED.",
+    "Implement execute_run(run, start_index=0, resume_in_flight=False) as an asyncio task: for each stage from start_index (recording current_stage_index): if a previous stage failed, mark this stage's jobs SKIPPED and continue AND call job.started.set() for each so any PENDING WebSocket waiter is released (FINDING 1); otherwise call start_stage(stage) unconditionally (idempotent) then await_stage(stage); a stage succeeds only if every job is SUCCESS. After the stage loop completes normally, set run.status = FAILED if any stage failed else SUCCESS, guarded on run.status == RUNNING so the TIMEDOUT path is never overwritten (FINDING 2). In finally, cancel run.timer (no-op if already fired/cancelled) on every exit from the loop (FINDING 4 part).",
+    "Implement the timeout timer task: sleeps until started_at + TIMEOUT_SECONDS; if it fires while run.status == RUNNING: set run.status TIMEDOUT; for every job currently RUNNING or WAIT set it TIMEDOUT and call pty.stop() (SIGSTOP, leaving PTY+reader in place; a job already SUCCESS/FAILED is left as-is); then run.task.cancel(). The CancelledError must propagate through gather->run_job->execute_run WITHOUT touching PTYs: do not catch-and-clean, do not kill/close, do not cancel _reap, do not remove add_reader.",
+    "Implement resume(name): 409 unless run.status == TIMEDOUT; for each TIMEDOUT job call pty.cont() and set RUNNING; cancel any still-pending timer then set run.status RUNNING and start a fresh timer with a new TIMEOUT_SECONDS budget (FINDING 4); start a new execute_run task with start_index=run.current_stage_index and resume_in_flight=True.",
+    "Implement the re-run tree-clear teardown (invoked by the clear decision from registry): call close() on any live PtySession, then delete WORK_ROOT/pipeline/<name> and WORK_ROOT/.sandfab/<name>, each target first passed through config.assert_contained against its intended path; and call job.started.set() for every job still PENDING with pty is None so a PENDING WebSocket waiter is released with the run cleared (FINDING 1).",
+    "Implement the ~1s wait-detection poll (design 'Wait-detection' + FINDING 4): scan ONLY jobs currently RUNNING or WAIT; for each call pty.is_waiting_on_input() and set WAIT when it detects a tty read-wait, revert to RUNNING when it does not; never change a PENDING, TIMEDOUT, SUCCESS, FAILED, or SKIPPED job.",
+    "Create tests/test_runner.py (unittest IsolatedAsyncioTestCase) with PtySession mocked: stage sequencing and skip propagation (a failed stage skips downstream and sets their started events); await_stage skips terminal jobs; idempotent start_stage on a resume whose in-flight stage mixes revived (pty set) and never-started (pty None, PENDING) jobs spawns only the latter and never awaits wait() on a None PTY; run.status becomes SUCCESS/FAILED after normal completion and is NOT overwritten when already TIMEDOUT; execute_run cancels run.timer on normal completion (no lingering timer); the skip branch sets job.started. Plus INTEGRATION tests (real bash): a two-stage pipeline where a stage-2 job reads a file a stage-1 job wrote by path; timeout -> SIGSTOP + task.cancel with PTYs open and wait() still pending, then resume -> SIGCONT with the same process finishing and a prior-SUCCESS job not re-running."
+  ],
+  "acceptance_criteria": [
+    "python3 -m pytest tests/test_runner.py -q passes all unit and integration tests.",
+    "A resume whose in-flight stage mixes revived and never-started jobs spawns only the never-started ones and never awaits wait() on a None PTY.",
+    "run.status is set to SUCCESS or FAILED on normal completion and is never overwritten when the run already reached TIMEDOUT.",
+    "Marking a stage's jobs SKIPPED sets each job's started event."
+  ],
+  "verification": [
+    "cd /home/z223050330/dev/sandfab && SANDFAB_WORK_ROOT=$(mktemp -d) python3 -m pytest tests/test_runner.py -q"
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}
