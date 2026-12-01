@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ pipeline.name }} — sandfab</title>
+  <link rel="stylesheet" href="/static/vendor/xterm.css">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="pipeline-view">
+  <header class="topbar">
+    <h1><a href="/">sandfab</a> / {{ pipeline.name }}</h1>
+    <span id="pipeline-status" class="status status-{{ pipeline.status | replace(' ', '-') }}">{{ pipeline.status }}</span>
+    <button id="run-btn" type="button" data-name="{{ pipeline.name }}">Run</button>
+    <button id="resume-btn" type="button" data-name="{{ pipeline.name }}">Resume</button>
+  </header>
+  <main>
+    <section class="graph" id="graph" aria-label="pipeline graph">
+      {% for stage in pipeline.stages %}
+      <div class="stage" data-stage="{{ stage.name }}">
+        <h2 class="stage-name">{{ stage.name }}</h2>
+        {% for job in stage.jobs %}
+        <button class="job job-{{ job.status }}" type="button"
+                data-stage="{{ stage.name }}" data-job="{{ job.name }}">
+          {{ job.name }}
+        </button>
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </section>
+    <section class="terminal-panel">
+      <div class="tabs" id="tabs" role="tablist"></div>
+      <div class="tab-bodies" id="tab-bodies"></div>
+    </section>
+  </main>
+  <script src="/static/vendor/xterm.js"></script>
+  <script src="/static/vendor/xterm-addon-fit.js"></script>
+  <script src="/static/app.js"></script>
+  <script>sandfab.initPipeline({{ pipeline.name | tojson }});</script>
+</body>
+</html>
