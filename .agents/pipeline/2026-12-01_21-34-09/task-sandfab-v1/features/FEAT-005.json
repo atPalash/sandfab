@@ -18,6 +18,7 @@
     "cd /home/z223050330/dev/sandfab && python3 -c \"import yaml; yaml.safe_load(open('examples/demo.yml'))\"",
     "cd /home/z223050330/dev/sandfab && podman build -t sandfab:latest . ; echo 'if no network, record command in findings'"
   ],
+  "status": "completed",
   "blocked_reason": null,
-  "findings": ""
+  "findings": "Created Dockerfile (slim ubuntu:22.04: bash, ca-certificates, procps, python3, python3-venv; no make/build-essential), sandfab.sh (single read-only root, sandfab-work volume, single free port in [SANDFAB_PORT,9000) -> P:8000, tmpfs /tmp & /run, --userns=keep-id, HOME=/home/sandfab/work; build/up/shell/down/reset), and examples/demo.yml (two stages produce->consume; writer writes out.txt, reader reads it via ../../produce/writer/out.txt using cat + python3). Engine code is COPYed to /opt/sandfab/sandfab with PYTHONPATH=/opt/sandfab (import path note for app.py: sandfab.app:app). Verification ran on 2026-12-01: `bash -n sandfab.sh` OK; `python3 -c yaml.safe_load(examples/demo.yml)` OK and load_pipeline_yaml parses it as pipeline 'demo'; network WAS available so `podman build -t sandfab:latest .` succeeded (image localhost/sandfab:latest). Dockerfile has no make/build-essential package; demo invokes no make."
 }

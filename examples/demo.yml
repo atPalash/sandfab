@@ -1,0 +1,21 @@
+# Portable two-stage demo: the 'produce' stage writes a file into its job dir and
+# the 'consume' stage reads it back by path from the producer's dir, showing
+# cross-stage sharing under /home/sandfab/work (acceptance #10, #26). Uses only
+# shell builtins and python3 shipped in the slim image — no make, no build tools.
+#
+# Each job runs with its cwd at /home/sandfab/work/pipeline/demo/<stage>/<job>,
+# so the consumer reaches the producer's output via a relative path.
+name: demo
+stages:
+  - produce
+  - consume
+jobs:
+  - name: writer
+    stage: produce
+    script:
+      - echo "hello from produce" > out.txt
+  - name: reader
+    stage: consume
+    script:
+      - cat ../../produce/writer/out.txt
+      - python3 -c "print(open('../../produce/writer/out.txt').read().strip())"
