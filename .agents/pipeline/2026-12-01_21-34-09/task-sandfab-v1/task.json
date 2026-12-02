@@ -1,7 +1,0 @@
-{
-  "task_id": "task-sandfab-v1",
-  "task_description": "Implement sandfab v1: a single-process Python (FastAPI/Uvicorn) GitLab-CI-like pipeline engine running in one long-lived Podman container, per the approved design 02-design.md (revision 4), with the 5 open design-review findings folded in. New sandfab/ package plus Dockerfile and sandfab.sh launcher.",
-  "status": "pending",
-  "feature_order": ["FEAT-001", "FEAT-002", "FEAT-003", "FEAT-004", "FEAT-005"],
-  "blocked_reason": null
-}

@@ -1,0 +1,99 @@
+# Multi-stage interactive AI demo with CLEAN routed answers.
+#
+# The interactive CLIs render full-screen TUIs, so their raw terminal capture
+# is unreadable redraws (and copilot's alt-screen conversation is lost on exit).
+# Instead of scraping that, we have each model WRITE its own answer to a plain
+# file (the tools have file-write permission), and the report reads that file.
+# You still chat live; the report stays clean.
+#
+# REQUIRES LOGIN FIRST (the engine cannot authenticate for you):
+#   ./sandfab.sh shell
+#   copilot      # GitHub login (needs a Copilot subscription)
+#   kiro-cli     # social login
+# Auth persists in the sandfab-work volume, so you log in once.
+#
+# STAGES
+#   prepare  one job writes the shared question to prompt.txt.
+#   ask      copilot + kiro run INTERACTIVELY (in parallel), seeded with just the
+#            question. Attach (Enter), chat and ask follow-ups, then exit (copilot
+#            /exit, kiro /quit). Ctrl-A then d detaches without ending the chat.
+#            When the chat ends, the job AUTOMATICALLY resumes that same session
+#            NON-interactively (copilot --continue, kiro --resume) and captures a
+#            clean final answer to answer.txt - no save instructions, no manual
+#            step. The engine also keeps the raw session in the job's console.log.
+#   review   copilot-review + kiro-review run ONE-SHOT (non-interactive, in
+#            parallel): each reads the OTHER model's answer.txt and critiques it.
+#   report   prints the question, both answers, and both reviews.
+#
+# $PREV
+#   The engine injects $PREV into every job: the combined stdout of the stage
+#   immediately before it (empty for the first stage). So `ask` reads the
+#   question straight from $PREV - no `cat` of a known path. Keep a stage's
+#   stdout clean if the next stage feeds $PREV to a tool. For non-linear reads
+#   (a job needing a specific sibling's output), use the explicit relative path.
+#
+# RE-RUN A LATER STAGE ONLY (reuses earlier output, no re-chatting):
+#   ./sandfab.sh run demo-ai --from-stage review
+name: demo-ai
+stages:
+  - prepare
+  - ask
+  - review
+  - report
+jobs:
+  # -- prepare -------------------------------------------------------------
+  - name: question
+    stage: prepare
+    script:
+      # Print ONLY the question: its stdout becomes $PREV for the next stage.
+      # tee also saves prompt.txt so the report can show the question later.
+      - echo "In one sentence, what is a CI/CD pipeline?" | tee prompt.txt
+
+  # -- ask (interactive, parallel; the model saves its own clean answer) ----
+  - name: copilot
+    stage: ask
+    script:
+      - echo "Attach (Enter), chat with Copilot, then /exit. Your answer is captured automatically."
+      - COPILOT_ALLOW_ALL=true copilot -i "$PREV" || true; COPILOT_ALLOW_ALL=true copilot --continue -p "Reply with your final answer to the question(s) in this conversation, as plain prose only." -s --no-color > answer.txt
+      - echo "copilot done"
+  - name: kiro
+    stage: ask
+    script:
+      - echo "Attach (Enter), chat with Kiro, then /quit. Your answer is captured automatically."
+      - kiro-cli chat --trust-workspace --trust-all-tools "/workflow run autoresearch $PREV" || true; kiro-cli chat --resume --no-interactive --trust-all-tools "Reply with your final answer to the question(s) in this conversation, as plain prose only." > answer.txt
+      - echo "kiro done"
+
+  # -- review (one-shot, parallel; each reads the OTHER model's answer) -----
+  - name: copilot-review
+    stage: review
+    script:
+      - echo "Copilot reviewing Kiro's answer..."
+      - cat ../../ask/kiro/answer.txt > peer.txt 2>/dev/null || echo "(kiro saved no answer.txt)" > peer.txt
+      - COPILOT_ALLOW_ALL=true copilot -p "In 2 sentences, critique this answer to what a CI/CD pipeline is, noting one strength and one gap. Answer to review - $(cat peer.txt)" -s --no-color | tee review.txt
+      - echo "copilot-review done"
+  - name: kiro-review
+    stage: review
+    script:
+      - echo "Kiro reviewing Copilot's answer..."
+      - cat ../../ask/copilot/answer.txt > peer.txt 2>/dev/null || echo "(copilot saved no answer.txt)" > peer.txt
+      - kiro-cli chat --no-interactive --trust-all-tools "In 2 sentences, critique this answer to what a CI/CD pipeline is, noting one strength and one gap. Answer to review - $(cat peer.txt)" | tee review.txt
+      - echo "kiro-review done"
+
+  # -- report (plain cat; the answers are already clean files) -------------
+  - name: report
+    stage: report
+    script:
+      - echo "=== Question ==="
+      - cat ../../prepare/question/prompt.txt
+      - echo
+      - echo "=== Copilot answered ==="
+      - cat ../../ask/copilot/answer.txt 2>/dev/null || echo "(copilot capture empty; see the copilot job's console.log)"
+      - echo
+      - echo "=== Kiro answered ==="
+      - cat ../../ask/kiro/answer.txt 2>/dev/null || echo "(kiro capture empty; see the kiro job's console.log)"
+      - echo
+      - echo "=== Copilot's review of Kiro ==="
+      - cat ../../review/copilot-review/review.txt
+      - echo
+      - echo "=== Kiro's review of Copilot ==="
+      - cat ../../review/kiro-review/review.txt

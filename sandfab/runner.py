@@ -114,6 +114,33 @@ def build_run(definition: PipelineDef) -> RunState:
 # -- per-stage execution ---------------------------------------------------
 
 
+# Cap on the PREV env var so a large upstream log cannot blow the child's
+# argv+env budget; the tail is kept (most recent output).
+_PREV_MAX_BYTES = 64 * 1024
+
+
+def _prev_stage_output(run: RunState, stage_index: int) -> str:
+    """Combined console output of the stage immediately before stage_index.
+
+    Empty for the first stage. For a multi-job prior stage the jobs' logs are
+    joined in order. CR/LF is normalized, the result is trimmed, and only the
+    last _PREV_MAX_BYTES are kept.
+    """
+    if stage_index <= 0:
+        return ""
+    parts: list[str] = []
+    for job in run.stages[stage_index - 1].jobs:
+        try:
+            raw = job.log_path.read_bytes()
+        except OSError:
+            continue
+        parts.append(raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", ""))
+    combined = "\n".join(p for p in parts if p).strip()
+    if len(combined) > _PREV_MAX_BYTES:
+        combined = combined[-_PREV_MAX_BYTES:]
+    return combined
+
+
 async def start_stage(run: RunState, stage: StageState) -> None:
     """Spawn every not-yet-started job in the stage. IDEMPOTENT.
 
@@ -122,6 +149,8 @@ async def start_stage(run: RunState, stage: StageState) -> None:
     caught before they started, without respawning the revived ones. Does not
     await any job's completion.
     """
+    stage_index = next(i for i, s in enumerate(run.stages) if s is stage)
+    prev_output = _prev_stage_output(run, stage_index)
     for job in stage.jobs:
         if job.pty is not None:
             continue
@@ -134,7 +163,7 @@ async def start_stage(run: RunState, stage: StageState) -> None:
         )
         config.assert_contained(job.work_dir, expected_data)
         config.assert_contained(job.log_path.parent, expected_control)
-        session = PtySession(job.script, job.work_dir, job.log_path.parent)
+        session = PtySession(job.script, job.work_dir, job.log_path.parent, prev_output)
         await session.start()
         job.pty = session
         job.started_at = time.time()
@@ -229,11 +258,26 @@ async def _run_timer(run: RunState) -> None:
     _fire_timeout(run)
 
 
-def start_run(run: RunState) -> RunState:
-    """Launch the execute_run task and its timeout timer."""
+def mark_prior_stages_complete(run: RunState, start_index: int) -> None:
+    """Mark every stage before start_index as reused from a prior run.
+
+    Used by a `--from-stage` run: the stages the user is skipping keep their
+    on-disk output (so later stages can read it) and are shown as SUCCESS with
+    no elapsed time, since they were not executed in this run. Their `started`
+    events are set so no waiter blocks on a stage that will never run here.
+    """
+    for stage in run.stages[:start_index]:
+        for job in stage.jobs:
+            job.status = JobStatus.SUCCESS
+            job.started.set()
+
+
+def start_run(run: RunState, start_index: int = 0) -> RunState:
+    """Launch the execute_run task (from start_index) and its timeout timer."""
     run.started_at = time.time()
     run.timeout_deadline = run.started_at + config.TIMEOUT_SECONDS
-    run.task = asyncio.ensure_future(execute_run(run))
+    run.current_stage_index = start_index
+    run.task = asyncio.ensure_future(execute_run(run, start_index=start_index))
     run.timer = asyncio.ensure_future(_run_timer(run))
     return run
 

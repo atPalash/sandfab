@@ -15,6 +15,7 @@ from sandfab.runner import (
     await_stage,
     build_run,
     execute_run,
+    mark_prior_stages_complete,
     poll_wait_states,
     resume,
     start_run,
@@ -30,11 +31,12 @@ class FakePty:
     """A PtySession stand-in for the unit tests: wait() returns a code chosen
     by the job's data-dir name, and the signal/teardown calls are recorded."""
 
-    def __init__(self, script, data_dir, control_dir, codes):
+    def __init__(self, script, data_dir, control_dir, codes, prev_output=""):
         self.script = script
         self.data_dir = Path(data_dir)
         self.control_dir = Path(control_dir)
         self._codes = codes
+        self.prev_output = prev_output
         self.started = False
         self.stopped = False
         self.conted = False
@@ -62,8 +64,8 @@ class FakePty:
 
 
 def _fake_pty_factory(codes):
-    def factory(script, data_dir, control_dir):
-        return FakePty(script, data_dir, control_dir, codes)
+    def factory(script, data_dir, control_dir, prev_output=""):
+        return FakePty(script, data_dir, control_dir, codes, prev_output)
 
     return factory
 
@@ -110,6 +112,35 @@ class ExecuteRunUnitTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(run.status, PipelineStatus.SUCCESS)
         self.assertTrue(all(j.status == JobStatus.SUCCESS for j in run.stages[0].jobs))
+
+    async def test_from_stage_skips_earlier_and_runs_later(self):
+        # --from-stage: earlier stage marked reused (SUCCESS, never spawned),
+        # start_index drives execution from the later stage only.
+        definition = _definition(
+            "fromstage",
+            ["ask", "report"],
+            [("q", "ask", ["true"]), ("r", "report", ["true"])],
+        )
+        run = build_run(definition)
+        mark_prior_stages_complete(run, 1)
+        ask = run.stages[0].jobs[0]
+        report = run.stages[1].jobs[0]
+
+        # Earlier stage is already SUCCESS with its waiter released, no PTY.
+        self.assertEqual(ask.status, JobStatus.SUCCESS)
+        self.assertTrue(ask.started.is_set())
+        self.assertIsNone(ask.pty)
+
+        with patch.object(runner, "PtySession", _fake_pty_factory({})):
+            await execute_run(run, start_index=1)
+
+        # The skipped stage was never spawned; the later stage ran and the run
+        # succeeds.
+        self.assertIsNone(ask.pty)
+        self.assertIsNone(ask.started_at)  # blank elapsed in the dashboard
+        self.assertIsNotNone(report.pty)
+        self.assertEqual(report.status, JobStatus.SUCCESS)
+        self.assertEqual(run.status, PipelineStatus.SUCCESS)
 
     async def test_terminal_status_not_overwriting_timedout(self):
         definition = _definition("to", ["build"], [("a", "build", ["true"])])
@@ -287,6 +318,28 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(consumer.exit_code, 0)
         await _wait_until(lambda: consumer.log_path.exists())
         self.assertIn(b"shared-data", consumer.log_path.read_bytes())
+
+    async def test_prev_stage_output_injected_as_env(self):
+        name = "chain"
+        definition = _definition(
+            name,
+            ["prepare", "ask"],
+            [("q", "prepare", ["true"]), ("c", "ask", ["true"])],
+        )
+        run = build_run(definition)
+        self._runs.append(run)
+        # Simulate the prepare job having produced output.
+        j0 = run.stages[0].jobs[0]
+        j0.log_path.parent.mkdir(parents=True, exist_ok=True)
+        j0.log_path.write_bytes(b"the question\r\n")
+
+        # First stage sees empty PREV; the second sees the prior stage's output.
+        self.assertEqual(runner._prev_stage_output(run, 0), "")
+        self.assertEqual(runner._prev_stage_output(run, 1), "the question")
+
+        with patch.object(runner, "PtySession", _fake_pty_factory({})):
+            await start_stage(run, run.stages[1])
+        self.assertEqual(run.stages[1].jobs[0].pty.prev_output, "the question")
 
     async def test_timeout_freeze_then_resume(self):
         name = "freeze"

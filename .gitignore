@@ -1,4 +1,7 @@
-certs/
-__pycache__/
-.venv
 .agents/
+certs/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/

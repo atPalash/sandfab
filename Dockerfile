@@ -2,21 +2,41 @@ FROM ubuntu:22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-# Slim base: the Python runtime, a venv builder, bash, CA certs, and procps for
-# interactive debugging inside the container. No compilers/build tooling.
+# Base: the Python runtime, a venv builder, bash, CA certs, procps, and sudo.
+# sudo lets jobs install packages at run time (apt-get update is stripped, so a
+# job runs `sudo apt-get update` first). The container root is writable; the
+# host stays protected by rootless Podman + --userns=keep-id, not by a
+# read-only rootfs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
+    curl \
+    git \
+    gnupg \
     procps \
     python3 \
     python3-venv \
+    sudo \
+    unzip \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# Corporate (GE) root CAs: this network uses a TLS-intercepting proxy whose CA
+# the clean Ubuntu image does not trust, so HTTPS to NodeSource / npm / kiro.dev
+# fails. Add the CAs to the system trust store before any HTTPS build step.
+COPY certs/*.crt /usr/local/share/ca-certificates/
+RUN update-ca-certificates
+# Node/npm use their own bundle, not the system store, so point them at ours.
+ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+
 # Fixed non-root user; rootless podman maps the host user onto it with
-# --userns=keep-id:uid=1000,gid=1000.
+# --userns=keep-id:uid=1000,gid=1000. Passwordless sudo lets jobs install
+# packages; under the user namespace, in-container root is still only the
+# unprivileged host user, so this grants no host access.
 RUN groupadd -g 1000 sandfab \
-    && useradd -u 1000 -g 1000 -m -s /bin/bash sandfab
+    && useradd -u 1000 -g 1000 -m -s /bin/bash sandfab \
+    && echo 'sandfab ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/sandfab \
+    && chmod 0440 /etc/sudoers.d/sandfab
 
 # Python venv for the engine; pip installs the pinned requirements into it.
 COPY requirements.txt /tmp/requirements.txt
@@ -25,12 +45,40 @@ RUN python3 -m venv /opt/venv \
     && rm /tmp/requirements.txt
 ENV PATH=/opt/venv/bin:$PATH
 
-# Engine code (read-only under /opt); PYTHONPATH makes it importable.
+# Engine code and bundled example pipelines (read-only under /opt); PYTHONPATH
+# makes the package importable. Normalize permissions: source files may carry
+# restrictive host modes (0600), which the non-root sandfab user could not read
+# under --userns=keep-id. Make the tree world-readable; drop copied bytecode.
 COPY sandfab /opt/sandfab/sandfab
+COPY examples /opt/sandfab/examples
+RUN find /opt/sandfab/sandfab -name __pycache__ -type d -prune -exec rm -rf {} + \
+    && chmod -R a+rX /opt/sandfab
 ENV PYTHONPATH=/opt/sandfab
 ENV PYTHONDONTWRITEBYTECODE=1
+
+# `sandfab` command wrapper so jobs/users run `sandfab run <name>`.
+RUN printf '#!/bin/sh\nexec python3 -m sandfab.cli "$@"\n' > /usr/local/bin/sandfab \
+    && chmod 0755 /usr/local/bin/sandfab
+
+# --- AI CLIs (for testing jobs that call AI tools) -----------------------
+# GitHub Copilot CLI (invoked as `copilot`) needs Node.js 22+; install it from
+# NodeSource, then the npm package globally. Requires a GitHub account with a
+# Copilot subscription and a `copilot` login at run time.
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && npm install -g @github/copilot \
+    && npm cache clean --force \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Kiro CLI (standalone binary, invoked as `kiro-cli`). The official installer is
+# a remote script; install it into the sandfab user's ~/.local so no root is
+# needed at run time. Authenticate at run time via social login.
+RUN su sandfab -c 'curl -fsSL https://cli.kiro.dev/install | HOME=/home/sandfab bash'
+ENV PATH=/home/sandfab/.local/bin:$PATH
 
 WORKDIR /home/sandfab
 USER sandfab
 
-CMD ["python", "-m", "uvicorn", "sandfab.app:app", "--host", "0.0.0.0", "--port", "8000"]
+# No web server: the container is a long-lived host you exec into and run
+# `sandfab run <pipeline>` in your terminal. Keep it alive.
+CMD ["sleep", "infinity"]
