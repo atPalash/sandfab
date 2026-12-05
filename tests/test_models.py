@@ -55,6 +55,27 @@ class PipelineValidationTest(unittest.TestCase):
             definition = load_pipeline_yaml(path)
             self.assertEqual(definition.name, "demo")
 
+    def test_output_and_secrets_validated(self):
+        for bad_output in ("../x", "/etc/passwd", ""):
+            data = _valid_def()
+            data["jobs"][0]["output"] = bad_output
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(PipelineDefError):
+                    load_pipeline_yaml(_write_yaml(tmp, data))
+        data = _valid_def()
+        data["secrets"] = ["bad name"]
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(PipelineDefError):
+                load_pipeline_yaml(_write_yaml(tmp, data))
+        data = _valid_def()
+        data["jobs"][0]["output"] = "out/answer.md"
+        data["secrets"] = ["API_TOKEN"]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                load_pipeline_yaml(_write_yaml(tmp, data)).jobs[0].output,
+                "out/answer.md",
+            )
+
     def test_zero_job_stage_rejected(self):
         data = _valid_def()
         data["stages"] = ["build", "test", "deploy"]

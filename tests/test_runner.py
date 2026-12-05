@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sandfab import config, registry, runner
+from sandfab.context import StageContext
 from sandfab.models import JobDef, PipelineDef
 from sandfab.runner import (
     JobState,
@@ -31,7 +32,10 @@ class FakePty:
     """A PtySession stand-in for the unit tests: wait() returns a code chosen
     by the job's data-dir name, and the signal/teardown calls are recorded."""
 
-    def __init__(self, script, data_dir, control_dir, codes, prev_output=""):
+    def __init__(
+        self, script, data_dir, control_dir, codes, prev_output="", extra_env=None
+    ):
+        self.extra_env = extra_env or {}
         self.script = script
         self.data_dir = Path(data_dir)
         self.control_dir = Path(control_dir)
@@ -64,8 +68,8 @@ class FakePty:
 
 
 def _fake_pty_factory(codes):
-    def factory(script, data_dir, control_dir, prev_output=""):
-        return FakePty(script, data_dir, control_dir, codes, prev_output)
+    def factory(script, data_dir, control_dir, prev_output="", extra_env=None):
+        return FakePty(script, data_dir, control_dir, codes, prev_output, extra_env)
 
     return factory
 
@@ -131,7 +135,9 @@ class ExecuteRunUnitTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ask.started.is_set())
         self.assertIsNone(ask.pty)
 
-        with patch.object(runner, "PtySession", _fake_pty_factory({})):
+        with patch.object(
+            runner.context, "build_stage_context", lambda *_: StageContext()
+        ), patch.object(runner, "PtySession", _fake_pty_factory({})):
             await execute_run(run, start_index=1)
 
         # The skipped stage was never spawned; the later stage ran and the run
@@ -333,13 +339,47 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         j0.log_path.parent.mkdir(parents=True, exist_ok=True)
         j0.log_path.write_bytes(b"the question\r\n")
 
-        # First stage sees empty PREV; the second sees the prior stage's output.
-        self.assertEqual(runner._prev_stage_output(run, 0), "")
-        self.assertEqual(runner._prev_stage_output(run, 1), "the question")
-
         with patch.object(runner, "PtySession", _fake_pty_factory({})):
             await start_stage(run, run.stages[1])
         self.assertEqual(run.stages[1].jobs[0].pty.prev_output, "the question")
+
+    async def test_context_cumulative_cleaned_redacted_with_output(self):
+        definition = _definition(
+            "ctx",
+            ["prepare", "ask", "review"],
+            [
+                ("q", "prepare", ["true"]),
+                ("c", "ask", ["true"]),
+                ("r", "review", ["true"]),
+            ],
+        )
+        definition.jobs[1].output = "answer.md"
+        definition.secrets = ["MY_SECRET"]
+        run = build_run(definition)
+        q, c, _ = (s.jobs[0] for s in run.stages)
+        q.log_path.parent.mkdir(parents=True, exist_ok=True)
+        q.log_path.write_bytes(b"\x1b[1;32mwhat?\x1b[0m\r\nspin\rdone token=abc123 hunter22\r\n")
+        c.log_path.parent.mkdir(parents=True, exist_ok=True)
+        c.log_path.write_bytes(b"TUI garbage\r\n")
+        c.work_dir.mkdir(parents=True, exist_ok=True)
+        (c.work_dir / "answer.md").write_text("the answer\n")
+
+        with patch.dict(os.environ, {"MY_SECRET": "hunter22"}), patch.object(
+            runner, "PtySession", _fake_pty_factory({})
+        ):
+            await start_stage(run, run.stages[2])
+
+        pty = run.stages[2].jobs[0].pty
+        text = Path(pty.extra_env["CONTEXT"]).read_text()
+        self.assertEqual(
+            text,
+            "[prepare/q]\nwhat?\ndone token=*** ***\n\n[ask/c]\nthe answer\n",
+        )
+        self.assertEqual(pty.prev_output, "the answer")
+        per_job = Path(pty.extra_env["CONTEXT_DIR"]) / "prepare" / "q.log"
+        self.assertIn("what?", per_job.read_text())
+        # Raw log is untouched.
+        self.assertIn(b"hunter22", q.log_path.read_bytes())
 
     async def test_timeout_freeze_then_resume(self):
         name = "freeze"

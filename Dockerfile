@@ -87,10 +87,8 @@ ENV PATH=/home/sandfab/.local/bin:$PATH
 # under --userns=keep-id. Make the tree world-readable; drop copied bytecode.
 COPY sandfab /opt/sandfab/sandfab
 COPY examples /opt/sandfab/examples
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN find /opt/sandfab/sandfab -name __pycache__ -type d -prune -exec rm -rf {} + \
-    && chmod -R a+rX /opt/sandfab \
-    && chmod 0755 /usr/local/bin/docker-entrypoint.sh
+    && chmod -R a+rX /opt/sandfab 
 ENV PYTHONPATH=/opt/sandfab
 ENV PYTHONDONTWRITEBYTECODE=1
 

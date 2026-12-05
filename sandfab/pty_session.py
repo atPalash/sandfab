@@ -34,7 +34,7 @@ def _make_controlling_tty() -> None:
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def _job_env(job_data_dir, prev_output: str = "") -> dict[str, str]:
+def _job_env(job_data_dir, prev_output: str = "", extra_env=None) -> dict[str, str]:
     """A minimal, fully specified environment for a job's shell.
 
     PREV carries the previous stage's combined output (empty for the first
@@ -42,7 +42,7 @@ def _job_env(job_data_dir, prev_output: str = "") -> dict[str, str]:
     path. See runner._prev_stage_output for how it is built.
     """
     data = str(job_data_dir)
-    return {
+    env = {
         # Match the container and interactive shell; job files still use PWD.
         "HOME": os.environ["HOME"],
         "PWD": data,
@@ -52,7 +52,12 @@ def _job_env(job_data_dir, prev_output: str = "") -> dict[str, str]:
         "TERM": "xterm-256color",
         # Previous stage's output (empty on the first stage).
         "PREV": prev_output,
+        # Paths to the context of all earlier stages (empty on the first stage).
+        "CONTEXT": "",
+        "CONTEXT_DIR": "",
     }
+    env.update(extra_env or {})
+    return env
 
 
 def _parse_state(stat_line: str) -> str:
@@ -78,11 +83,14 @@ class _Subscriber:
 
 
 class PtySession:
-    def __init__(self, script, job_data_dir, control_dir, prev_output="") -> None:
+    def __init__(
+        self, script, job_data_dir, control_dir, prev_output="", extra_env=None
+    ) -> None:
         self.script = list(script)
         self.job_data_dir = Path(job_data_dir)
         self.control_dir = Path(control_dir)
         self.prev_output = prev_output
+        self.extra_env = dict(extra_env or {})
         self.script_path = self.control_dir / "script.sh"
         self.log_path = self.control_dir / "console.log"
 
@@ -119,7 +127,7 @@ class PtySession:
             cwd=str(self.job_data_dir),
             start_new_session=True,
             preexec_fn=_make_controlling_tty,
-            env=_job_env(self.job_data_dir, self.prev_output),
+            env=_job_env(self.job_data_dir, self.prev_output, self.extra_env),
         )
         os.close(slave_fd)
         os.set_blocking(master_fd, False)
@@ -205,6 +213,12 @@ class PtySession:
     def write(self, data: bytes) -> None:
         if self._master_fd is None:
             return
+        # Recorded so its echo can be removed from context passed downstream.
+        try:
+            with open(self.control_dir / "input.log", "ab") as fh:
+                fh.write(data)
+        except OSError:
+            pass
         os.write(self._master_fd, data)
 
     def resize(self, rows: int, cols: int) -> None:

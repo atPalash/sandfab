@@ -6,10 +6,12 @@ cross-field validation rule on `pipeline.yml` input. Any failure raises
 """
 
 import re
+from pathlib import PurePosixPath
 
 import yaml
 from pydantic import BaseModel
 
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -43,12 +45,14 @@ class JobDef(BaseModel):
     name: str
     stage: str
     script: list[str]
+    output: str | None = None
 
 
 class PipelineDef(BaseModel):
     name: str
     stages: list[str]
     jobs: list[JobDef]
+    secrets: list[str] = []
 
 
 def load_pipeline_yaml(path) -> PipelineDef:
@@ -78,6 +82,10 @@ def _validate(definition: PipelineDef) -> None:
     # Pipeline name.
     if not is_safe_name(definition.name):
         raise PipelineDefError(f"invalid pipeline name '{definition.name}'")
+
+    for secret in definition.secrets:
+        if not _ENV_NAME_RE.match(secret):
+            raise PipelineDefError(f"invalid secret name '{secret}'")
 
     # Stages: non-empty, unique, each safe.
     if len(definition.stages) < 1:
@@ -118,6 +126,14 @@ def _validate(definition: PipelineDef) -> None:
             if not isinstance(line, str) or line == "":
                 raise PipelineDefError(
                     f"job '{job.name}' script lines must be non-empty strings"
+                )
+
+        if job.output is not None:
+            out = PurePosixPath(job.output)
+            if job.output == "" or out.is_absolute() or ".." in out.parts:
+                raise PipelineDefError(
+                    f"job '{job.name}' output must be a relative path "
+                    "inside the job directory"
                 )
 
         stage_counts[job.stage] += 1

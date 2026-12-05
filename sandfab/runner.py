@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from sandfab import config, registry
+from sandfab import config, context, registry
 from sandfab.models import PipelineDef
 from sandfab.pty_session import PtySession
 from sandfab.states import JobStatus, PipelineStatus
@@ -38,6 +38,7 @@ class JobState:
     script: list[str]
     work_dir: Path
     log_path: Path
+    output: str | None = None
     status: JobStatus = JobStatus.PENDING
     pty: PtySession | None = None
     exit_code: int | None = None
@@ -83,6 +84,8 @@ class RunState:
     current_stage_index: int = 0
     task: asyncio.Task | None = None
     timer: asyncio.Task | None = None
+    secrets: list[str] = field(default_factory=list)
+    context_cache: dict = field(default_factory=dict)
 
 
 def build_run(definition: PipelineDef) -> RunState:
@@ -94,6 +97,7 @@ def build_run(definition: PipelineDef) -> RunState:
                 name=job.name,
                 stage=stage_name,
                 script=list(job.script),
+                output=job.output,
                 work_dir=config.PIPELINE_ROOT
                 / definition.name
                 / stage_name
@@ -108,37 +112,12 @@ def build_run(definition: PipelineDef) -> RunState:
             if job.stage == stage_name
         ]
         stages.append(StageState(name=stage_name, jobs=jobs))
-    return RunState(pipeline_name=definition.name, stages=stages)
+    return RunState(
+        pipeline_name=definition.name, stages=stages, secrets=list(definition.secrets)
+    )
 
 
 # -- per-stage execution ---------------------------------------------------
-
-
-# Cap on the PREV env var so a large upstream log cannot blow the child's
-# argv+env budget; the tail is kept (most recent output).
-_PREV_MAX_BYTES = 64 * 1024
-
-
-def _prev_stage_output(run: RunState, stage_index: int) -> str:
-    """Combined console output of the stage immediately before stage_index.
-
-    Empty for the first stage. For a multi-job prior stage the jobs' logs are
-    joined in order. CR/LF is normalized, the result is trimmed, and only the
-    last _PREV_MAX_BYTES are kept.
-    """
-    if stage_index <= 0:
-        return ""
-    parts: list[str] = []
-    for job in run.stages[stage_index - 1].jobs:
-        try:
-            raw = job.log_path.read_bytes()
-        except OSError:
-            continue
-        parts.append(raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", ""))
-    combined = "\n".join(p for p in parts if p).strip()
-    if len(combined) > _PREV_MAX_BYTES:
-        combined = combined[-_PREV_MAX_BYTES:]
-    return combined
 
 
 async def start_stage(run: RunState, stage: StageState) -> None:
@@ -150,7 +129,11 @@ async def start_stage(run: RunState, stage: StageState) -> None:
     await any job's completion.
     """
     stage_index = next(i for i, s in enumerate(run.stages) if s is stage)
-    prev_output = _prev_stage_output(run, stage_index)
+    ctx = context.build_stage_context(run, stage_index)
+    extra_env = {
+        "CONTEXT": str(ctx.context_file or ""),
+        "CONTEXT_DIR": str(ctx.context_dir or ""),
+    }
     for job in stage.jobs:
         if job.pty is not None:
             continue
@@ -163,7 +146,9 @@ async def start_stage(run: RunState, stage: StageState) -> None:
         )
         config.assert_contained(job.work_dir, expected_data)
         config.assert_contained(job.log_path.parent, expected_control)
-        session = PtySession(job.script, job.work_dir, job.log_path.parent, prev_output)
+        session = PtySession(
+            job.script, job.work_dir, job.log_path.parent, ctx.prev, extra_env
+        )
         await session.start()
         job.pty = session
         job.started_at = time.time()

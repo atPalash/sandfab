@@ -7,6 +7,9 @@
 # After Copilot exits, the job exports the full chat to answer.md.
 # Re-run reviews without re-chatting:
 #   ./sandfab.sh demo-ai run --from-stage review
+# Each stage receives the cleaned, redacted logs of all earlier stages via
+# $CONTEXT (one file) and $CONTEXT_DIR/<stage>/<job>.log; `output:` replaces a
+# job's noisy terminal log with a clean file in that context.
 name: demo-ai
 stages:
   - prepare
@@ -17,10 +20,11 @@ jobs:
   - name: question
     stage: prepare
     script:
-      - echo "What is solar eclipse?" | tee prompt.txt
+      - echo "What is solar eclipse?"
 
   - name: copilot
     stage: ask
+    output: answer.md
     script:
       - COPILOT_ALLOW_ALL=true copilot -i "/caveman $PREV" || echo "Copilot exited; exporting the conversation."
       - COPILOT_ALLOW_ALL=true copilot --continue -p "The interactive Q&A is complete. Do not add a new answer; reply only with 'Transcript exported.'" -s --no-color --share answer.md > /dev/null
@@ -29,28 +33,16 @@ jobs:
   - name: claude-review
     stage: review
     script:
-      - answer=$(<../../ask/copilot/answer.md); question=$(<../../prepare/question/prompt.txt)
       - >-
-        claude -p "/caveman-review '$question': $answer" | tee review.txt
+        claude -p "/caveman-review: $(cat "$CONTEXT")"
 
   - name: kiro-review
     stage: review
     script:
-      - answer=$(<../../ask/copilot/answer.md); question=$(<../../prepare/question/prompt.txt)
       - >-
-        kiro-cli chat --no-interactive --trust-all-tools "/caveman-review '$question': $answer" | tee review.txt
+        kiro-cli chat --no-interactive --trust-all-tools "/caveman-review: $(cat "$CONTEXT")"
 
   - name: report
     stage: report
     script:
-      - question=$(<../../prepare/question/prompt.txt)
-      - copilot_transcript=$(<../../ask/copilot/answer.md)
-      - kiro_review=$(<../../review/kiro-review/review.txt)
-      - claude_review=$(<../../review/claude-review/review.txt)
-      - |-
-        cat <<EOF | tee report.txt
-        Question: $question
-        Copilot transcript: $copilot_transcript
-        Claude's review: $claude_review
-        Kiro's review: $kiro_review
-        EOF
+      - cat "$CONTEXT" | tee report.txt
