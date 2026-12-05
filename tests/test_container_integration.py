@@ -129,6 +129,16 @@ class ContainerIntegrationTest(unittest.TestCase):
         return result[0] == pid
 
     def test_pipeline_commands_and_interactive_detach(self):
+        skill_paths = self._exec(
+            "sh", "-c",
+            "test -d \"$HOME/.copilot/caveman\" && "
+            "test -f \"$HOME/.kiro/skills/caveman/SKILL.md\" && "
+            "test -f \"$HOME/.claude/skills/caveman/SKILL.md\" && echo available",
+        )
+        self.assertIn("available", skill_paths.stdout)
+        claude = self._exec("sh", "-c", "command -v claude")
+        self.assertTrue(claude.stdout.strip(), claude.stderr)
+
         self._write_pipeline("demo", ["echo container-ok"])
 
         listed = self._exec("sandfab", "list")

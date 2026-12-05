@@ -54,7 +54,8 @@ up() {
         --userns=keep-id:uid=1000,gid=1000 \
         --user 1000:1000 \
         -v "$VOLUME":/home/sandfab/work \
-        -e HOME=/home/sandfab/work \
+        -e HOME=/home/sandfab \
+        -e SANDFAB_WORK_ROOT=/home/sandfab/work \
         -e PYTHONDONTWRITEBYTECODE=1 \
         "$IMAGE" >/dev/null
     echo "sandfab is up. Run a pipeline with:"

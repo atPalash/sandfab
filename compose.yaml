@@ -42,7 +42,8 @@ services:
       # - ./examples:/home/sandfab/work/definitions:ro
 
     environment:
-      HOME: /home/sandfab/work
+      HOME: /home/sandfab
+      SANDFAB_WORK_ROOT: /home/sandfab/work
       PYTHONDONTWRITEBYTECODE: "1"
 
     restart: unless-stopped

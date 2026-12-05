@@ -3,9 +3,18 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from sandfab import config
-from sandfab.pty_session import PtySession, _parse_state
+from sandfab.pty_session import PtySession, _job_env, _parse_state
+
+
+class JobEnvironmentTest(unittest.TestCase):
+    def test_home_comes_from_container_environment(self):
+        with patch.dict(os.environ, {"HOME": "/home/sandfab"}):
+            env = _job_env("/tmp/job")
+
+        self.assertEqual(env["HOME"], "/home/sandfab")
 
 
 class StateParserTest(unittest.TestCase):

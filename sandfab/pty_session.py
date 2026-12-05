@@ -43,11 +43,8 @@ def _job_env(job_data_dir, prev_output: str = "") -> dict[str, str]:
     """
     data = str(job_data_dir)
     return {
-        # HOME points at the shared work volume (not the per-job dir) so that a
-        # one-time interactive login (copilot, kiro-cli) persists there and is
-        # visible to jobs. PWD/cwd stay per-job, so cross-stage file sharing by
-        # relative path is unaffected.
-        "HOME": "/home/sandfab/work",
+        # Match the container and interactive shell; job files still use PWD.
+        "HOME": os.environ["HOME"],
         "PWD": data,
         "TMPDIR": "/tmp",
         # Include ~/.local/bin so user-installed CLIs (kiro-cli) are found.

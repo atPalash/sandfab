@@ -45,16 +45,35 @@ RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
     && rm /tmp/requirements.txt
 ENV PATH=/opt/venv/bin:$PATH
+ENV HOME=/home/sandfab
+ENV SANDFAB_WORK_ROOT=/home/sandfab/work
 
 # --- AI CLIs (for testing jobs that call AI tools) -----------------------
 # GitHub Copilot CLI (invoked as `copilot`) needs Node.js 22+; install it from
 # NodeSource, then the npm package globally. Requires a GitHub account with a
 # Copilot subscription and a `copilot` login at run time.
+ARG CLAUDE_CODE_VERSION=2.1.337
+ARG CAVEMAN_VERSION=v5.1.0
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && npm install -g @github/copilot \
+    && npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Caveman installs its complete client integrations (skills, commands, hooks,
+# and agents) for the terminal clients already present in this image.
+RUN curl -fsSL \
+      "https://raw.githubusercontent.com/JuliusBrussee/caveman/${CAVEMAN_VERSION}/install.sh" \
+      -o /tmp/caveman-install.sh \
+    && chmod 0755 /tmp/caveman-install.sh \
+    && mkdir -p /tmp/caveman-npm-cache \
+    && chown -R sandfab:sandfab /tmp/caveman-npm-cache \
+    && su sandfab -c \
+       "HOME=/home/sandfab NPM_CONFIG_CACHE=/tmp/caveman-npm-cache \
+        bash /tmp/caveman-install.sh \
+        --only claude --only copilot --only kiro --non-interactive" \
+    && rm -rf /tmp/caveman-install.sh /tmp/caveman-npm-cache
 
 # Kiro CLI (standalone binary, invoked as `kiro-cli`). The official installer is
 # a remote script; install it into the sandfab user's ~/.local so no root is
@@ -68,8 +87,10 @@ ENV PATH=/home/sandfab/.local/bin:$PATH
 # under --userns=keep-id. Make the tree world-readable; drop copied bytecode.
 COPY sandfab /opt/sandfab/sandfab
 COPY examples /opt/sandfab/examples
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN find /opt/sandfab/sandfab -name __pycache__ -type d -prune -exec rm -rf {} + \
-    && chmod -R a+rX /opt/sandfab
+    && chmod -R a+rX /opt/sandfab \
+    && chmod 0755 /usr/local/bin/docker-entrypoint.sh
 ENV PYTHONPATH=/opt/sandfab
 ENV PYTHONDONTWRITEBYTECODE=1
 
