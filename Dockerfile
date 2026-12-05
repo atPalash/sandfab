@@ -16,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     python3 \
     python3-venv \
+    tmux \
     sudo \
     unzip \
     && apt-get clean \
@@ -45,21 +46,6 @@ RUN python3 -m venv /opt/venv \
     && rm /tmp/requirements.txt
 ENV PATH=/opt/venv/bin:$PATH
 
-# Engine code and bundled example pipelines (read-only under /opt); PYTHONPATH
-# makes the package importable. Normalize permissions: source files may carry
-# restrictive host modes (0600), which the non-root sandfab user could not read
-# under --userns=keep-id. Make the tree world-readable; drop copied bytecode.
-COPY sandfab /opt/sandfab/sandfab
-COPY examples /opt/sandfab/examples
-RUN find /opt/sandfab/sandfab -name __pycache__ -type d -prune -exec rm -rf {} + \
-    && chmod -R a+rX /opt/sandfab
-ENV PYTHONPATH=/opt/sandfab
-ENV PYTHONDONTWRITEBYTECODE=1
-
-# `sandfab` command wrapper so jobs/users run `sandfab run <name>`.
-RUN printf '#!/bin/sh\nexec python3 -m sandfab.cli "$@"\n' > /usr/local/bin/sandfab \
-    && chmod 0755 /usr/local/bin/sandfab
-
 # --- AI CLIs (for testing jobs that call AI tools) -----------------------
 # GitHub Copilot CLI (invoked as `copilot`) needs Node.js 22+; install it from
 # NodeSource, then the npm package globally. Requires a GitHub account with a
@@ -76,9 +62,25 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
 RUN su sandfab -c 'curl -fsSL https://cli.kiro.dev/install | HOME=/home/sandfab bash'
 ENV PATH=/home/sandfab/.local/bin:$PATH
 
+# Engine code and bundled example pipelines (read-only under /opt); PYTHONPATH
+# makes the package importable. Normalize permissions: source files may carry
+# restrictive host modes (0600), which the non-root sandfab user could not read
+# under --userns=keep-id. Make the tree world-readable; drop copied bytecode.
+COPY sandfab /opt/sandfab/sandfab
+COPY examples /opt/sandfab/examples
+RUN find /opt/sandfab/sandfab -name __pycache__ -type d -prune -exec rm -rf {} + \
+    && chmod -R a+rX /opt/sandfab
+ENV PYTHONPATH=/opt/sandfab
+ENV PYTHONDONTWRITEBYTECODE=1
+
+# `sandfab` command wrapper so jobs/users run `sandfab <name> run`.
+RUN printf '#!/bin/sh\nexec python3 -m sandfab.cli "$@"\n' > /usr/local/bin/sandfab \
+    && chmod 0755 /usr/local/bin/sandfab
+
 WORKDIR /home/sandfab
 USER sandfab
 
 # No web server: the container is a long-lived host you exec into and run
-# `sandfab run <pipeline>` in your terminal. Keep it alive.
+# `sandfab <pipeline> run` in your terminal. Interactive runs use tmux so
+# Ctrl-A then d detaches without stopping the pipeline. Keep it alive.
 CMD ["sleep", "infinity"]

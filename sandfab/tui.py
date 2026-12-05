@@ -7,12 +7,16 @@ terminal — raw passthrough both ways, so interactive jobs can prompt — and
 press Ctrl-A then d to detach back to the dashboard. No web server, no browser.
 
 When stdin/stdout is not a TTY the dashboard is replaced by a plain line log so
-`sandfab run` stays usable in scripts.
+`sandfab <pipeline> run` stays usable in scripts. Interactive runs are hosted in tmux;
+Ctrl-A then d returns from a job to the dashboard, or detaches the whole
+pipeline when already on the dashboard.
 """
 
 import asyncio
 import os
 import signal
+import shutil
+import subprocess
 import sys
 import termios
 import time
@@ -50,6 +54,7 @@ _PIPE_COLOR = {
     PipelineStatus.SUCCESS: "\x1b[32m",
     PipelineStatus.FAILED: "\x1b[31m",
     PipelineStatus.TIMEDOUT: "\x1b[35m",
+    PipelineStatus.CANCELLED: "\x1b[31m",
 }
 _SPINNER = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"
 
@@ -116,6 +121,27 @@ class TerminalUI:
     def _write(self, s: str) -> None:
         os.write(1, s.encode("utf-8", "replace"))
 
+    def _set_tmux_prefix(self, prefix: str, detach_key: bool) -> None:
+        """Avoid tmux consuming Ctrl-A d while a job is attached."""
+        if "TMUX" not in os.environ or shutil.which("tmux") is None:
+            return
+        subprocess.run(
+            ["tmux", "set-option", "-t", os.environ.get("TMUX_PANE", ""),
+             "prefix", prefix],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        command = ["tmux", "bind-key", "-T", "prefix", "d", "detach-client"]
+        if not detach_key:
+            command = ["tmux", "unbind-key", "-T", "prefix", "d"]
+        subprocess.run(
+            command,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
     # -- dashboard rendering ----------------------------------------------
 
     def render(self) -> None:
@@ -157,9 +183,9 @@ class TerminalUI:
             out.append("\x1b[K\r\n")
         if self.finished:
             hint = (f"{pc}{BOLD}finished: {self.run.status.value}{RESET}{DIM}"
-                    "  \u00b7  \u2191/\u2193 select \u00b7 Enter view job \u00b7 q quit")
+                    "  \u00b7  \u2191/\u2193 select \u00b7 Enter view job")
         else:
-            hint = DIM + "\u2191/\u2193 select \u00b7 Enter attach \u00b7 q quit"
+            hint = DIM + "\u2191/\u2193 select \u00b7 Enter attach"
         out.append(f"{hint}{RESET}\x1b[K\r\n")
         if self.flash:
             out.append(f"\x1b[33m{self.flash}{RESET}\x1b[K\r\n")
@@ -201,12 +227,9 @@ class TerminalUI:
             self.render()
         elif data in (b"\r", b"\n"):             # attach
             self._attach(self.jobs[self.sel])
-        elif data in (b"q", b"\x03"):            # quit / Ctrl-C
-            if self.finished:
-                self.quit_event.set()
-            else:
-                self._abort()
-                self.quit_event.set()
+        elif data == b"\x03":                    # Ctrl-C cancels
+            self._abort()
+            self.quit_event.set()
 
     def _attach_input(self, data: bytes) -> None:
         """Forward keystrokes to the job; detach on Ctrl-A d (or Ctrl-]).
@@ -243,6 +266,7 @@ class TerminalUI:
             return
         self.mode = "attach"
         self.attach_job = job
+        self._set_tmux_prefix("C-b", detach_key=False)
         tty.setraw(self.fd)
         self._write("\x1b[2J\x1b[H")
         self._write(
@@ -282,6 +306,7 @@ class TerminalUI:
         self.attach_job = None
         self.prefix_pending = False
         self.mode = "dash"
+        self._set_tmux_prefix("C-a", detach_key=True)
         tty.setcbreak(self.fd)
         self._write("\x1b[2J")
         self.render()
@@ -303,6 +328,7 @@ class TerminalUI:
 
     def _abort(self) -> None:
         self.aborted = True
+        self.run.status = PipelineStatus.CANCELLED
         for job in self.jobs:
             if job.pty is not None:
                 job.pty.kill()
@@ -317,6 +343,8 @@ class TerminalUI:
 def _exit_code(run: "runner.RunState") -> int:
     if run.status == PipelineStatus.SUCCESS:
         return 0
+    if run.status == PipelineStatus.CANCELLED:
+        return 130
     if run.status == PipelineStatus.TIMEDOUT:
         return 124
     return 1
@@ -330,13 +358,15 @@ async def _drive(run: "runner.RunState", start_index: int = 0) -> None:
         pass  # timeout (status TIMEDOUT) or abort
 
 
-async def run_interactive(run: "runner.RunState", start_index: int = 0) -> int:
+async def run_interactive(
+    run: "runner.RunState", start_index: int = 0, wait_for_quit: bool = True
+) -> int:
     ui = TerminalUI(run)
     ui.setup()
     render = asyncio.ensure_future(ui.render_loop())
     try:
         await _drive(run, start_index=start_index)
-        if not ui.aborted:
+        if not ui.aborted and wait_for_quit:
             # Keep the final dashboard on screen so the run is readable (and
             # jobs can still be attached) until the user presses q.
             ui.finished = True
@@ -382,7 +412,11 @@ async def run_plain(run: "runner.RunState", start_index: int = 0) -> int:
     return _exit_code(run)
 
 
-async def run_pipeline(run: "runner.RunState", start_index: int = 0) -> int:
+async def run_pipeline(
+    run: "runner.RunState", start_index: int = 0, wait_for_quit: bool = True
+) -> int:
     if sys.stdin.isatty() and sys.stdout.isatty():
-        return await run_interactive(run, start_index=start_index)
+        return await run_interactive(
+            run, start_index=start_index, wait_for_quit=wait_for_quit
+        )
     return await run_plain(run, start_index=start_index)

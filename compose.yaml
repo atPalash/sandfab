@@ -10,7 +10,7 @@
 #
 # Usage (Podman):
 #   podman compose up -d --build                      # build image + start
-#   podman compose exec -it sandfab sandfab run demo  # run a pipeline (TTY)
+#   podman compose exec -it sandfab sandfab demo run  # run a pipeline (TTY)
 #   podman compose exec -i  sandfab sandfab list       # list pipelines
 #   podman compose down                                # stop + remove (volume kept)
 #   podman compose down -v                             # also delete the work volume

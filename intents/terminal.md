@@ -30,10 +30,20 @@ terminal** (no web UI / browser in this MVP — that is deferred to a later MVP)
 ## 3. Trigger
 
 - A **foreground CLI command**, run inside the container:
-  `sandfab run <pipeline.yml | name>` (a name resolves to
-  `/home/sandfab/work/definitions/<name>.yml` or a bundled example). It runs
+  `sandfab <pipeline> run` runs a pipeline. A name resolves to
+  `/home/sandfab/work/definitions/<name>.yml` or a bundled example. It runs
   the pipeline, renders the live view, and exits with the run's status code.
-  `sandfab list` lists available pipelines.
+  `sandfab list` lists user-installed pipelines from
+  `/home/sandfab/work/definitions/`; bundled examples are not listed.
+  Pipeline-specific lifecycle
+  commands use `sandfab <pipeline> status`, which prints the pipeline, stage,
+  and job tree with current statuses, plus `sandfab <pipeline> attach` and
+  `sandfab <pipeline> cancel`. Use `sandfab <pipeline> duplicate <new-name>`
+  to copy a validated definition without copying prior run data.
+  Interactive runs are hosted in a tmux session.
+  If a persisted run is `RUNNING` but its tmux session no longer exists
+  (for example after a container restart), `status` changes it to `ORPHANED`;
+  it must be started again rather than attached.
 
 ## 4. Container and filesystem
 
@@ -77,9 +87,11 @@ terminal** (no web UI / browser in this MVP — that is deferred to a later MVP)
   while a run of that name is in progress.
 - Re-running a **finished** pipeline shows a **warning** ("this will clear the
   previous run of `<name>`"):
-  - on **accept**, the engine deletes the existing
+  - **`y`** accepts and deletes the existing
     `/home/sandfab/work/pipeline/<name>/` tree and starts a fresh run,
-  - on **cancel**, nothing changes.
+  - **`b`** backs up both the pipeline artifacts and control/log tree under
+    `/home/sandfab/work/backups/<name>/<timestamp>/`, then starts a fresh run,
+  - **`n`** or Enter cancels and leaves everything unchanged.
 - One tree per pipeline name. No per-pipeline run history.
 
 ## 7. Timeout and resume
@@ -116,12 +128,16 @@ terminal** (no web UI / browser in this MVP — that is deferred to a later MVP)
 
 ## 9. Terminal pipeline view (GitLab-CI-like)
 
-- Rendered in the terminal by the `sandfab run` command (no server, no browser).
+- Rendered in the terminal by the `sandfab <pipeline> run` command (no server, no browser).
 - A **live dashboard**, redrawn in place: stages top to bottom, each job a row
   with a coloured **status glyph** (✓/✗/spinner/‖/»/○/hourglass), its status,
   and elapsed time; the overall pipeline status in the header.
-- **Arrow keys** move the selection, **Enter** attaches the selected job's
-  terminal (§8), **q** quits.
+- **Arrow keys** move the selection and **Enter** attaches the selected job's
+  terminal (§8). There is no dashboard `q` command.
+- The outer tmux session uses **Ctrl-A then d** to detach the whole running
+  pipeline without stopping it. The detached worker continues until completion.
+  When attached to a job, **Ctrl-A then d** returns to the dashboard first; the
+  whole pipeline can then be detached from the dashboard.
 - When stdin/stdout is not a TTY, the dashboard degrades to a plain line log of
   job state changes so the command stays script-usable.
 
@@ -141,7 +157,7 @@ terminal** (no web UI / browser in this MVP — that is deferred to a later MVP)
 
 ## 12. Definition of done (MVP demo)
 
-Inside the container, run `sandfab run demo` → the terminal shows the live
+Inside the container, run `sandfab demo run` → the terminal shows the live
 dashboard with stages and jobs moving PENDING → RUNNING → (WAIT) →
 SUCCESS/FAILED, a later stage consumes an earlier stage's output by path,
 attaching a job (Enter) shows its live/replayed terminal and Ctrl-A then d
@@ -178,5 +194,5 @@ How the Python package (`sandfab/`) fits together:
   and `--from-stage` (`start_run(start_index)` / `mark_prior_stages_complete`).
 - **`tui.py`** — terminal dashboard and job attach (forwards keystrokes + resize,
   detach with Ctrl-A then d); `run_pipeline` dispatches to interactive or plain.
-- **`cli.py`** — `sandfab run` / `list`, target resolution (definitions before
+- **`cli.py`** — `sandfab <pipeline> run` / `list`, target resolution (definitions before
   bundled examples), the re-run clear, and the `--from-stage` flag.

@@ -33,7 +33,7 @@
 #   (a job needing a specific sibling's output), use the explicit relative path.
 #
 # RE-RUN A LATER STAGE ONLY (reuses earlier output, no re-chatting):
-#   ./sandfab.sh run demo-ai --from-stage review
+#   ./sandfab.sh demo-ai run --from-stage review
 name: demo-ai
 stages:
   - prepare

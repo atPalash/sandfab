@@ -18,3 +18,5 @@ class PipelineStatus(str, Enum):
     SUCCESS = "SUCCESS"
     FAILED = "FAILED"
     TIMEDOUT = "TIMEDOUT"
+    CANCELLED = "CANCELLED"
+    ORPHANED = "ORPHANED"

@@ -3,7 +3,11 @@
 #   ./sandfab.sh build        build the image
 #   ./sandfab.sh up           start the long-lived container (no web server)
 #   ./sandfab.sh add <src> [dest]  copy a file/dir into the work volume (no rebuild)
-#   ./sandfab.sh run <name>   run a pipeline in your terminal (interactive)
+#   ./sandfab.sh <name> run   run a pipeline in your terminal (interactive)
+#   ./sandfab.sh <name> status show pipeline run status
+#   ./sandfab.sh <name> attach reattach to a detached pipeline
+#   ./sandfab.sh <name> cancel cancel a running pipeline
+#   ./sandfab.sh <name> duplicate <new-name> duplicate a pipeline definition
 #   ./sandfab.sh list         list available pipelines
 #   ./sandfab.sh shell        open a bash shell in the running container
 #   ./sandfab.sh down         stop and remove the container (work volume kept)
@@ -12,9 +16,10 @@
 # SANDFAB_IMAGE selects the image (e.g. a registry image after `podman pull`).
 #
 # There is no browser UI in this MVP: the pipeline view is rendered in the
-# terminal. `up` starts a keep-alive container; `run` execs into it and runs
-# `sandfab run <name>` with an interactive TTY so jobs can prompt and you can
-# attach to a job's terminal (Ctrl-A then d to detach).
+# terminal. `up` starts a keep-alive container; `<name> run` execs into it and runs
+# `sandfab <name> run` with an interactive TTY. Press Ctrl-A then d in the
+# dashboard to detach the whole pipeline without stopping it; use
+# `sandfab <name> status` or `sandfab <name> attach` afterward.
 #
 # Filesystem: the container root is writable so jobs can `sudo` and install
 # packages; those changes persist for the life of this long-lived container and
@@ -31,11 +36,16 @@ IMAGE=${SANDFAB_IMAGE:-sandfab:latest}
 
 usage() {
     sed -n '2,10p' "$0"
-    exit 1
+    exit "${1:-1}"
 }
+
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "help" ]; then
+    usage 0
+fi
 
 build() {
     cd "$(dirname "$0")"
+    podman image prune -f
     podman build -t "$IMAGE" .
 }
 
@@ -48,7 +58,7 @@ up() {
         -e PYTHONDONTWRITEBYTECODE=1 \
         "$IMAGE" >/dev/null
     echo "sandfab is up. Run a pipeline with:"
-    echo "  ./sandfab.sh run <name>      (e.g. demo)"
+    echo "  ./sandfab.sh demo run        (e.g. demo)"
     echo "  ./sandfab.sh list"
 }
 
@@ -104,14 +114,17 @@ add() {
     case "$base" in
     *.yml | *.yaml)
         if [ "${dest%/}" = "definitions" ]; then
-            echo "run it with:  ./sandfab.sh run ${base%.*}"
+            echo "run it with:  ./sandfab.sh ${base%.*} run"
         fi
         ;;
     esac
 }
 
-run() {
-    podman exec -it -w /home/sandfab/work "$NAME" sandfab run "$@"
+pipeline_command() {
+    local pipeline="$1"
+    local command="$2"
+    shift 2
+    podman exec -it -w /home/sandfab/work "$NAME" sandfab "$pipeline" "$command" "$@"
 }
 
 list_pipelines() {
@@ -138,7 +151,14 @@ shift || true
 case "$cmd" in
 build | up | shell | down | reset) "$cmd" ;;
 add) add "$@" ;;
-run) run "$@" ;;
 list) list_pipelines ;;
-*) usage ;;
+*)
+    case "${1:-}" in
+    run | status | attach | cancel | duplicate)
+        pipeline_command "$cmd" "$@"
+        ;;
+    *)
+        usage
+        ;;
+    esac
 esac

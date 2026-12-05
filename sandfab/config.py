@@ -12,6 +12,7 @@ WORK_ROOT = Path(os.environ.get("SANDFAB_WORK_ROOT", "/home/sandfab/work"))
 
 PIPELINE_ROOT = WORK_ROOT / "pipeline"
 CONTROL_ROOT = WORK_ROOT / ".sandfab"
+RUNS_ROOT = CONTROL_ROOT / "runs"
 DEFINITIONS_ROOT = WORK_ROOT / "definitions"
 
 TIMEOUT_SECONDS = int(os.environ.get("SANDFAB_TIMEOUT", "3600"))
