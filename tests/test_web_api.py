@@ -90,7 +90,7 @@ class WebApiTest(unittest.TestCase):
     # -- UI routes ---------------------------------------------------------
 
     def test_spa_routes_serve_html(self):
-        for path in ("/", "/pipelines", "/pipelines/api-service/edit"):
+        for path in ("/", "/pipelines", "/pipelines/api-service/edit", "/terminals", "/analytics"):
             resp = self.client.get(path)
             self.assertEqual(resp.status_code, 200, path)
             self.assertIn("text/html", resp.headers["content-type"])
@@ -427,6 +427,76 @@ class WebApiTest(unittest.TestCase):
         payload = json.loads(lines[0].removeprefix("data:").strip())
         self.assertIn("pipelines", payload)
         self.assertEqual([p["name"] for p in payload["pipelines"]], ["sse-pipe"])
+
+    # -- #13-#18: Interactive container terminals --------------------------
+
+    def test_interactive_terminals_crud_and_multi_instance(self):
+        r0 = self.client.get("/api/terminals")
+        self.assertEqual(r0.status_code, 200)
+        self.assertEqual(r0.json()["terminals"], [])
+
+        t1 = self.client.post("/api/terminals", json={})
+        self.assertEqual(t1.status_code, 201)
+        s1 = t1.json()
+        self.assertEqual(s1["name"], "terminal-1")
+        self.assertEqual(s1["status"], "running")
+
+        t2 = self.client.post("/api/terminals", json={"name": "copilot-auth"})
+        self.assertEqual(t2.status_code, 201)
+        s2 = t2.json()
+        self.assertEqual(s2["name"], "copilot-auth")
+
+        listing = self.client.get("/api/terminals").json()["terminals"]
+        self.assertEqual([t["id"] for t in listing], [s1["id"], s2["id"]])
+
+        # Rename works and empty name is rejected.
+        ren = self.client.patch(f"/api/terminals/{s1['id']}", json={"name": "editor-shell"})
+        self.assertEqual(ren.status_code, 200)
+        self.assertEqual(ren.json()["name"], "editor-shell")
+        self.assertEqual(
+            self.client.patch(f"/api/terminals/{s1['id']}", json={"name": "   "}).status_code,
+            422,
+        )
+
+        # Restart keeps id and name.
+        restarted = self.client.post(f"/api/terminals/{s1['id']}/restart")
+        self.assertEqual(restarted.status_code, 200)
+        self.assertEqual(restarted.json()["id"], s1["id"])
+        self.assertEqual(restarted.json()["name"], "editor-shell")
+        self.assertEqual(restarted.json()["status"], "running")
+
+        # Delete removes session; unknown returns 404.
+        self.assertEqual(self.client.delete(f"/api/terminals/{s1['id']}").status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/terminals/{s1['id']}").status_code, 404)
+        self.assertEqual(len(self.client.get("/api/terminals").json()["terminals"]), 1)
+
+    def test_interactive_terminal_ws_io_scrollback_and_origin(self):
+        created = self.client.post("/api/terminals", json={"name": "work"}).json()
+        sid = created["id"]
+
+        # Cross-origin WebSocket must be rejected.
+        with self.assertRaises(Exception):
+            with self.client.websocket_connect(
+                f"/ws/terminals/{sid}",
+                headers={"origin": "https://evil.example"},
+            ):
+                pass
+
+        # Connect, send command, verify output.
+        collected = ""
+        with self.client.websocket_connect(f"/ws/terminals/{sid}") as ws:
+            ws.send_text(json.dumps({"type": "resize", "rows": 24, "cols": 80}))
+            ws.send_text(json.dumps({"type": "input", "data": "echo SANDFAB_SHELL_OK\n"}))
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and "SANDFAB_SHELL_OK" not in collected:
+                collected += ws.receive_text()
+        self.assertIn("SANDFAB_SHELL_OK", collected)
+
+        # Re-attaching replays scrollback from the still-alive session.
+        replayed = ""
+        with self.client.websocket_connect(f"/ws/terminals/{sid}") as ws:
+            replayed = ws.receive_text()
+        self.assertIn("SANDFAB_SHELL_OK", replayed)
 
     # -- Persisted status sync with CLI ------------------------------------
 

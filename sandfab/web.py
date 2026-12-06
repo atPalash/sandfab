@@ -6,6 +6,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -22,6 +23,7 @@ from sandfab.models import (
     load_pipeline_yaml,
     validate_pipeline_def,
 )
+from sandfab.shell_session import ShellManager
 from sandfab.states import JobStatus, PipelineStatus
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -33,6 +35,26 @@ class RunRequest(BaseModel):
 
 class DuplicateRequest(BaseModel):
     name: str | None = None
+
+
+class TerminalCreateRequest(BaseModel):
+    name: str | None = None
+
+
+class TerminalRenameRequest(BaseModel):
+    name: str
+
+
+def _is_same_origin(websocket: WebSocket) -> bool:
+    """Reject cross-origin browser WebSocket handshakes to protect local shells."""
+    origin = websocket.headers.get("origin")
+    if not origin:
+        return True
+    host = websocket.headers.get("host")
+    if not host:
+        return False
+    parsed = urlparse(origin)
+    return parsed.netloc.lower() == host.lower()
 
 
 class PipelinePayload(BaseModel):
@@ -370,6 +392,7 @@ class _EventHub:
 
 def create_app() -> FastAPI:
     hub = _EventHub()
+    shells = ShellManager()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -388,8 +411,10 @@ def create_app() -> FastAPI:
             except asyncio.CancelledError:
                 pass
             runner.remove_state_listener(_on_state_change)
+            shells.close_all()
 
     app = FastAPI(title="Sandfab Dashboard", lifespan=lifespan)
+    app.state.shells = shells
 
     if _STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
@@ -810,6 +835,134 @@ def create_app() -> FastAPI:
             },
         )
 
+    # -- Interactive container terminals -----------------------------------
+
+    @app.get("/api/terminals")
+    async def list_terminals():
+        return {"terminals": shells.list_sessions()}
+
+    @app.post("/api/terminals", status_code=201)
+    async def create_terminal(body: TerminalCreateRequest | None = None):
+        name = body.name if body else None
+        try:
+            session = await shells.create(name=name)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return session.to_dict()
+
+    @app.patch("/api/terminals/{session_id}")
+    async def rename_terminal(session_id: str, body: TerminalRenameRequest):
+        try:
+            session = shells.rename(session_id, body.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if session is None:
+            raise HTTPException(status_code=404, detail="terminal session not found")
+        return session.to_dict()
+
+    @app.post("/api/terminals/{session_id}/restart")
+    async def restart_terminal(session_id: str):
+        session = await shells.restart(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="terminal session not found")
+        return session.to_dict()
+
+    @app.delete("/api/terminals/{session_id}")
+    async def delete_terminal(session_id: str):
+        if not shells.delete(session_id):
+            raise HTTPException(status_code=404, detail="terminal session not found")
+        return {"deleted": session_id}
+
+    @app.websocket("/ws/terminals/{session_id}")
+    async def interactive_terminal_ws(websocket: WebSocket, session_id: str):
+        if not _is_same_origin(websocket):
+            await websocket.close(code=4403)
+            return
+        await websocket.accept()
+
+        session = shells.get(session_id)
+        if session is None:
+            await websocket.close(code=4404)
+            return
+
+        sub = session.subscribe()
+        try:
+            replay = session.get_scrollback()
+            if replay:
+                await websocket.send_text(replay.decode("utf-8", errors="replace"))
+
+            if not session.is_alive:
+                await websocket.close(code=1000)
+                return
+
+            async def pump_output() -> None:
+                while True:
+                    if sub.overflowed:
+                        await websocket.close(code=sub.close_code or 4408)
+                        return
+                    if session.exit_code is not None and sub.queue.empty():
+                        return
+                    get_task = asyncio.create_task(sub.queue.get())
+                    exit_task = asyncio.create_task(session.wait())
+                    done, pending = await asyncio.wait(
+                        {get_task, exit_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+                    if get_task in done:
+                        chunk = get_task.result()
+                        sub.bytes = max(0, sub.bytes - len(chunk))
+                        await websocket.send_text(
+                            chunk.decode("utf-8", errors="replace")
+                        )
+                    else:
+                        while not sub.queue.empty():
+                            chunk = sub.queue.get_nowait()
+                            sub.bytes = max(0, sub.bytes - len(chunk))
+                            await websocket.send_text(
+                                chunk.decode("utf-8", errors="replace")
+                            )
+                        return
+
+            async def pump_input() -> None:
+                while True:
+                    msg = await websocket.receive_text()
+                    try:
+                        parsed = json.loads(msg)
+                    except ValueError:
+                        session.write(msg.encode("utf-8"))
+                        continue
+                    if isinstance(parsed, dict):
+                        msg_type = parsed.get("type")
+                        if msg_type == "input":
+                            data = parsed.get("data", "")
+                            if isinstance(data, str):
+                                session.write(data.encode("utf-8"))
+                        elif msg_type == "resize":
+                            rows = int(parsed.get("rows", 0))
+                            cols = int(parsed.get("cols", 0))
+                            session.resize(rows, cols)
+                        elif msg_type == "clear":
+                            session.clear_scrollback()
+
+            out_task = asyncio.create_task(pump_output())
+            in_task = asyncio.create_task(pump_input())
+            done, pending = await asyncio.wait(
+                {out_task, in_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            try:
+                await websocket.close(code=1000)
+            except Exception:
+                pass
+        except WebSocketDisconnect:
+            pass
+        finally:
+            session.unsubscribe(sub)
+
     # -- SPA routes --------------------------------------------------------
 
     def _serve_index():
@@ -822,6 +975,8 @@ def create_app() -> FastAPI:
     @app.get("/pipelines")
     @app.get("/pipelines/new")
     @app.get("/pipelines/{name}/edit")
+    @app.get("/terminals")
+    @app.get("/analytics")
     async def spa_routes(name: str | None = None):
         return _serve_index()
 
