@@ -50,17 +50,20 @@ build() {
 }
 
 up() {
+    local port="${SANDFAB_PORT:-8000}"
     podman run -d --name "$NAME" \
         --userns=keep-id:uid=1000,gid=1000 \
         --user 1000:1000 \
+        -p "127.0.0.1:${port}:8000" \
         -v "$VOLUME":/home/sandfab/work \
         -e HOME=/home/sandfab \
         -e SANDFAB_WORK_ROOT=/home/sandfab/work \
+        -e SANDFAB_PORT=8000 \
         -e PYTHONDONTWRITEBYTECODE=1 \
         "$IMAGE" >/dev/null
-    echo "sandfab is up. Run a pipeline with:"
-    echo "  ./sandfab.sh demo run        (e.g. demo)"
-    echo "  ./sandfab.sh list"
+    echo "sandfab is up:"
+    echo "  Dashboard: http://localhost:${port}"
+    echo "  CLI:       ./sandfab.sh demo run | ./sandfab.sh list"
 }
 
 add() {

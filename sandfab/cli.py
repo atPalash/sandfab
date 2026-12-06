@@ -158,6 +158,7 @@ def _reconcile_status(name: str, data: dict) -> dict:
     """Mark a persisted run orphaned when its tmux session disappeared."""
     if (
         data.get("status") == PipelineStatus.RUNNING.value
+        and data.get("session") != "web"
         and shutil.which("tmux") is not None
         and not _session_exists(data.get("session", _session_name(name)))
     ):

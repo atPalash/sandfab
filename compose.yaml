@@ -41,9 +41,13 @@ services:
       # Optional: expose the repo's example pipelines read-only at startup.
       # - ./examples:/home/sandfab/work/definitions:ro
 
+    ports:
+      - "127.0.0.1:${SANDFAB_PORT:-8000}:8000"
+
     environment:
       HOME: /home/sandfab
       SANDFAB_WORK_ROOT: /home/sandfab/work
+      SANDFAB_PORT: "8000"
       PYTHONDONTWRITEBYTECODE: "1"
 
     restart: unless-stopped

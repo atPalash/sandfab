@@ -435,6 +435,81 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(quick.status, JobStatus.SUCCESS)
         self.assertEqual(quick.exit_code, 0)
 
+    async def test_cancel_running_run_kills_pty_and_marks_cancelled(self):
+        name = "cancelme"
+        definition = _definition(
+            name,
+            ["build", "deploy"],
+            [
+                ("sleeper", "build", ["sleep 30"]),
+                ("push", "deploy", ["echo should-not-run"]),
+            ],
+        )
+        run = build_run(definition)
+        self._runs.append(run)
+        registry.runs[name] = run
+
+        with patch.object(config, "TIMEOUT_SECONDS", 30):
+            start_run(run)
+            sleeper = run.stages[0].jobs[0]
+            push = run.stages[1].jobs[0]
+            await _wait_until(
+                lambda: sleeper.pty is not None
+                and sleeper.status == JobStatus.RUNNING
+            )
+
+            cancelled = runner.cancel(name)
+            self.assertIs(cancelled, run)
+            self.assertEqual(run.status, PipelineStatus.CANCELLED)
+            # PENDING downstream jobs have their started event released.
+            self.assertTrue(push.started.is_set())
+            # Process exits promptly after SIGKILL.
+            rc = await asyncio.wait_for(sleeper.pty.wait(), timeout=5)
+            self.assertNotEqual(rc, 0)
+            with self.assertRaises(asyncio.CancelledError):
+                await run.task
+
+    async def test_cancel_timedout_run_kills_pty_and_marks_cancelled(self):
+        name = "cancel-frozen"
+        definition = _definition(
+            name,
+            ["build"],
+            [("sleeper", "build", ["sleep 30"])],
+        )
+        run = build_run(definition)
+        self._runs.append(run)
+        registry.runs[name] = run
+
+        with patch.object(config, "TIMEOUT_SECONDS", 30):
+            start_run(run)
+            sleeper = run.stages[0].jobs[0]
+            await _wait_until(
+                lambda: sleeper.pty is not None
+                and sleeper.status == JobStatus.RUNNING
+            )
+            runner._fire_timeout(run)
+            with self.assertRaises(asyncio.CancelledError):
+                await run.task
+            self.assertEqual(run.status, PipelineStatus.TIMEDOUT)
+
+            runner.cancel(name)
+            self.assertEqual(run.status, PipelineStatus.CANCELLED)
+            rc = await asyncio.wait_for(sleeper.pty.wait(), timeout=5)
+            self.assertNotEqual(rc, 0)
+
+    async def test_cancel_unknown_or_finished_raises(self):
+        with self.assertRaises(runner.CancelError):
+            runner.cancel("no-such-pipeline")
+
+        definition = _definition("done-pipe", ["build"], [("ok", "build", ["true"])])
+        run = build_run(definition)
+        self._runs.append(run)
+        registry.runs["done-pipe"] = run
+        await asyncio.wait_for(execute_run(run), timeout=10)
+        self.assertEqual(run.status, PipelineStatus.SUCCESS)
+        with self.assertRaises(runner.CancelError):
+            runner.cancel("done-pipe")
+
 
 if __name__ == "__main__":
     unittest.main()
