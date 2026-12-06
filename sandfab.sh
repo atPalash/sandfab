@@ -9,6 +9,7 @@
 #   ./sandfab.sh <name> cancel cancel a running pipeline
 #   ./sandfab.sh <name> duplicate <new-name> duplicate a pipeline definition
 #   ./sandfab.sh list         list available pipelines
+#   ./sandfab.sh view [pipelines|terminals|analytics] open the web UI in a browser
 #   ./sandfab.sh shell        open a bash shell in the running container
 #   ./sandfab.sh down         stop and remove the container (work volume kept)
 #   ./sandfab.sh reset        down + delete the work volume (all runs/outputs)
@@ -35,7 +36,7 @@ VOLUME=sandfab-work
 IMAGE=${SANDFAB_IMAGE:-sandfab:latest}
 
 usage() {
-    sed -n '2,10p' "$0"
+    sed -n '2,16p' "$0"
     exit "${1:-1}"
 }
 
@@ -50,17 +51,20 @@ build() {
 }
 
 up() {
+    local port="${SANDFAB_PORT:-8000}"
     podman run -d --name "$NAME" \
         --userns=keep-id:uid=1000,gid=1000 \
         --user 1000:1000 \
+        -p "127.0.0.1:${port}:8000" \
         -v "$VOLUME":/home/sandfab/work \
         -e HOME=/home/sandfab \
         -e SANDFAB_WORK_ROOT=/home/sandfab/work \
+        -e SANDFAB_PORT=8000 \
         -e PYTHONDONTWRITEBYTECODE=1 \
         "$IMAGE" >/dev/null
-    echo "sandfab is up. Run a pipeline with:"
-    echo "  ./sandfab.sh demo run        (e.g. demo)"
-    echo "  ./sandfab.sh list"
+    echo "sandfab is up:"
+    echo "  Dashboard: http://localhost:${port}"
+    echo "  CLI:       ./sandfab.sh demo run | ./sandfab.sh list"
 }
 
 add() {
@@ -136,6 +140,25 @@ shell() {
     podman exec -it -w /home/sandfab/work "$NAME" bash -l
 }
 
+view_ui() {
+    local port="${SANDFAB_PORT:-8000}"
+    local target="${1:-pipelines}"
+    case "$target" in
+    pipelines) target="pipelines" ;;
+    terminal | terminals) target="terminals" ;;
+    analytics) target="analytics" ;;
+    *)
+        echo "usage: ./sandfab.sh view [pipelines|terminals|analytics]" >&2
+        exit 1
+        ;;
+    esac
+    local url="http://localhost:${port}/${target}"
+    echo "$url"
+    if command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$url" >/dev/null 2>&1 &
+    fi
+}
+
 down() {
     podman rm -f -t 10 "$NAME" >/dev/null 2>&1 || true
     echo "sandfab stopped and removed (work volume kept)"
@@ -153,6 +176,7 @@ case "$cmd" in
 build | up | shell | down | reset) "$cmd" ;;
 add) add "$@" ;;
 list) list_pipelines ;;
+view) view_ui "$@" ;;
 *)
     case "${1:-}" in
     run | status | attach | cancel | duplicate)

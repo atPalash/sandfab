@@ -36,6 +36,10 @@ def rerun_decision(name: str, confirm: bool) -> str:
     status = run.status
     if status in (PipelineStatus.RUNNING, PipelineStatus.TIMEDOUT):
         return "block"
-    if status in (PipelineStatus.SUCCESS, PipelineStatus.FAILED):
+    if status in (
+        PipelineStatus.SUCCESS,
+        PipelineStatus.FAILED,
+        PipelineStatus.CANCELLED,
+    ):
         return "clear" if confirm else "warn"
     return "start"

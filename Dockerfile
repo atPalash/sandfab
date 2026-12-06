@@ -123,7 +123,7 @@ RUN printf '#!/bin/sh\nexec python3 -m sandfab.cli "$@"\n' > /usr/local/bin/sand
 WORKDIR /home/sandfab
 USER sandfab
 
-# No web server: the container is a long-lived host you exec into and run
-# `sandfab <pipeline> run` in your terminal. Interactive runs use tmux so
-# Ctrl-A then d detaches without stopping the pipeline. Keep it alive.
-CMD ["sleep", "infinity"]
+EXPOSE 8000
+
+# Run the Sandfab web dashboard by default (CLI commands still work via exec).
+CMD ["python3", "-m", "sandfab.web"]

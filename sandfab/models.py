@@ -78,6 +78,12 @@ def load_pipeline_yaml(path) -> PipelineDef:
     return definition
 
 
+def validate_pipeline_def(definition: PipelineDef) -> PipelineDef:
+    """Validate a PipelineDef instance against all cross-field rules."""
+    _validate(definition)
+    return definition
+
+
 def _validate(definition: PipelineDef) -> None:
     # Pipeline name.
     if not is_safe_name(definition.name):

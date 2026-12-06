@@ -28,6 +28,34 @@ class ResumeError(Exception):
     """Raised when resume is requested for a run that is not TIMEDOUT."""
 
 
+class CancelError(Exception):
+    """Raised when cancel is requested for a run that is not active."""
+
+
+# Optional state-change hooks (e.g. SSE broadcaster in web.py).
+_state_listeners: list = []
+
+
+def add_state_listener(callback) -> None:
+    if callback not in _state_listeners:
+        _state_listeners.append(callback)
+
+
+def remove_state_listener(callback) -> None:
+    try:
+        _state_listeners.remove(callback)
+    except ValueError:
+        pass
+
+
+def notify_state_change() -> None:
+    for cb in list(_state_listeners):
+        try:
+            cb()
+        except Exception:
+            pass
+
+
 # -- state -----------------------------------------------------------------
 
 
@@ -153,6 +181,7 @@ async def start_stage(run: RunState, stage: StageState) -> None:
         job.pty = session
         job.started_at = time.time()
         job.started.set()
+        notify_state_change()
 
 
 async def run_job(job: JobState) -> None:
@@ -161,6 +190,7 @@ async def run_job(job: JobState) -> None:
     job.exit_code = rc
     job.finished_at = time.time()
     job.status = JobStatus.SUCCESS if rc == 0 else JobStatus.FAILED
+    notify_state_change()
 
 
 async def await_stage(stage: StageState) -> None:
@@ -190,6 +220,7 @@ async def execute_run(
                 for job in stage.jobs:
                     job.status = JobStatus.SKIPPED
                     job.started.set()
+                notify_state_change()
                 continue
 
             # Idempotent: spawns every job on a fresh stage, only the
@@ -207,6 +238,20 @@ async def execute_run(
             run.status = (
                 PipelineStatus.FAILED if previous_failed else PipelineStatus.SUCCESS
             )
+            notify_state_change()
+    except Exception:
+        if run.status == PipelineStatus.RUNNING:
+            run.status = PipelineStatus.FAILED
+            for stage in run.stages:
+                for job in stage.jobs:
+                    if job.status in (JobStatus.RUNNING, JobStatus.WAIT):
+                        job.status = JobStatus.FAILED
+                        job.started.set()
+                    elif job.status == JobStatus.PENDING:
+                        job.status = JobStatus.SKIPPED
+                        job.started.set()
+            notify_state_change()
+        raise
     finally:
         # Cancel the timer on every exit from the loop, including the
         # timeout-driven CancelledError; a no-op if it already fired (FINDING 4).
@@ -235,6 +280,7 @@ def _fire_timeout(run: RunState) -> None:
                     job.pty.stop()  # SIGSTOP, PTY + reader left in place
     if run.task is not None:
         run.task.cancel()
+    notify_state_change()
 
 
 async def _run_timer(run: RunState) -> None:
@@ -291,6 +337,42 @@ def resume(name: str) -> RunState:
             run, start_index=run.current_stage_index, resume_in_flight=True
         )
     )
+    notify_state_change()
+    return run
+
+
+def cancel(name: str) -> RunState:
+    """Cancel an active (RUNNING or TIMEDOUT) run in-process."""
+    run = registry.runs.get(name)
+    if run is None or run.status not in (
+        PipelineStatus.RUNNING,
+        PipelineStatus.TIMEDOUT,
+    ):
+        raise CancelError(f"pipeline '{name}' is not active")
+
+    run.status = PipelineStatus.CANCELLED
+    if run.timer is not None:
+        run.timer.cancel()
+
+    now = time.time()
+    for stage in run.stages:
+        for job in stage.jobs:
+            if job.status in (
+                JobStatus.RUNNING,
+                JobStatus.WAIT,
+                JobStatus.TIMEDOUT,
+            ):
+                if job.pty is not None:
+                    job.pty.kill()
+                job.status = JobStatus.FAILED
+                job.finished_at = now
+            elif job.status == JobStatus.PENDING:
+                job.status = JobStatus.SKIPPED
+                job.started.set()
+
+    if run.task is not None:
+        run.task.cancel()
+    notify_state_change()
     return run
 
 
@@ -350,8 +432,10 @@ def poll_wait_states(run: RunState) -> None:
             waiting = job.pty.is_waiting_on_input()
             if waiting and job.status == JobStatus.RUNNING:
                 job.status = JobStatus.WAIT
+                notify_state_change()
             elif not waiting and job.status == JobStatus.WAIT:
                 job.status = JobStatus.RUNNING
+                notify_state_change()
 
 
 async def wait_detection_loop(interval: float = 1.0) -> None:
