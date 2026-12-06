@@ -12,3 +12,9 @@
 | 10 | `GET /api/pipelines/{name}/stages/{stage}/jobs/{job}/logs` | Fetch `console.log` (ANSI-cleaned by default, `?q=` search, or `?raw=1` for raw xterm.js replay) |
 | 11 | `WS /ws/pipelines/{name}/stages/{stage}/jobs/{job}/terminal` | Live PTY stream + stdin input (for `WAIT` jobs) + terminal resize |
 | 12 | `GET /api/events` (SSE) | Push live pipeline/stage/job status changes (KPIs, stage dots, `WAIT` indicator, and Follow active job) |
+| 13 | `GET /api/terminals` | List interactive container shell sessions |
+| 14 | `POST /api/terminals` | Create and start a new interactive `bash -l` PTY session (optional `{ "name": "..." }`) |
+| 15 | `PATCH /api/terminals/{id}` | Rename an interactive terminal tab |
+| 16 | `POST /api/terminals/{id}/restart` | Restart an interactive terminal session in place |
+| 17 | `DELETE /api/terminals/{id}` | Terminate and close an interactive terminal session |
+| 18 | `WS /ws/terminals/{id}` | Interactive shell PTY stream (scrollback replay, stdin input, resize, clear; same-origin checked) |

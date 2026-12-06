@@ -3,14 +3,15 @@
   const toastEl = document.getElementById("toast");
 
   const state = {
-    view: "dashboard", // "dashboard" | "editor"
+    view: "dashboard", // "dashboard" | "editor" | "terminals" | "analytics"
+    sseConnected: false,
     kpis: { total: 0, running: 0, paused: 0, failed: 0, passed: 0, idle: 0, cancelled: 0 },
     pipelines: [],
     q: "",
     statusFilter: "all",
     sortOrder: "asc",
     openMenu: null,
-    // Docked terminal state
+    // Docked job terminal state (Pipelines view)
     term: {
       open: false,
       pipeline: null,
@@ -22,6 +23,16 @@
       logQuery: "",
       logContent: "",
       logHasRaw: false,
+      ws: null,
+      xterm: null,
+      fitAddon: null,
+      resizeObs: null,
+    },
+    // Interactive container shells state (Sandfab Terminals view)
+    shells: {
+      list: [], // [{ id, name, status, exit_code, cwd, created_at }]
+      activeId: null,
+      status: "disconnected", // "connecting" | "connected" | "exited" | "disconnected"
       ws: null,
       xterm: null,
       fitAddon: null,
@@ -86,6 +97,23 @@
 
   async function syncRoute() {
     const path = window.location.pathname;
+    if (path !== "/terminals") {
+      detachShellClient();
+    }
+    if (path === "/terminals") {
+      closeTerminal();
+      state.view = "terminals";
+      await loadShells(true);
+      render();
+      attachActiveShell();
+      return;
+    }
+    if (path === "/analytics") {
+      closeTerminal();
+      state.view = "analytics";
+      render();
+      return;
+    }
     if (path === "/pipelines/new") {
       closeTerminal();
       initNewEditor();
@@ -128,7 +156,13 @@
     if (state.sse) state.sse.close();
     const es = new EventSource("/api/events");
     state.sse = es;
+    es.onopen = () => {
+      state.sseConnected = true;
+      updateSidebarStatus();
+    };
     es.onmessage = (ev) => {
+      state.sseConnected = true;
+      updateSidebarStatus();
       try {
         const snap = JSON.parse(ev.data);
         state.kpis = snap.kpis;
@@ -142,9 +176,19 @@
       }
     };
     es.onerror = () => {
+      state.sseConnected = false;
+      updateSidebarStatus();
       es.close();
       setTimeout(connectSSE, 2000);
     };
+  }
+
+  function updateSidebarStatus() {
+    const el = document.getElementById("sidebar-sse-status");
+    if (!el) return;
+    el.innerHTML = state.sseConnected
+      ? `<span class="sf-dot sf-dot-ok"></span><span>Connected</span>`
+      : `<span class="sf-dot sf-dot-warn"></span><span>Reconnecting&hellip;</span>`;
   }
 
   function applySnapshotFilter(allPipelines) {
@@ -1036,32 +1080,417 @@
     `;
   }
 
-  function render() {
-    if (state.view === "dashboard") {
-      appEl.innerHTML = renderDashboardHtml();
-      if (
-        state.term.open &&
-        state.term.mode === "log" &&
-        state.term.logHasRaw &&
-        !state.term.logQuery.trim()
-      ) {
-        mountHistoricalXterm(state.term.logContent);
+  // -- Interactive container shells (Sandfab Terminals view) --------------
+
+  async function loadShells(autoCreate = false) {
+    const res = await api("/api/terminals");
+    if (res.ok && res.data && Array.isArray(res.data.terminals)) {
+      state.shells.list = res.data.terminals;
+    }
+    if (autoCreate && state.shells.list.length === 0) {
+      const created = await api("/api/terminals", { method: "POST", body: JSON.stringify({}) });
+      if (created.ok && created.data) {
+        state.shells.list = [created.data];
       }
-    } else {
-      appEl.innerHTML = renderEditorHtml();
+    }
+    if (!state.shells.list.some((s) => s.id === state.shells.activeId)) {
+      state.shells.activeId = state.shells.list.length ? state.shells.list[0].id : null;
+    }
+  }
+
+  function detachShellClient() {
+    const sh = state.shells;
+    if (sh.ws) {
+      try { sh.ws.close(); } catch {}
+      sh.ws = null;
+    }
+    if (sh.resizeObs) {
+      sh.resizeObs.disconnect();
+      sh.resizeObs = null;
+    }
+    if (sh.xterm) {
+      sh.xterm.dispose();
+      sh.xterm = null;
+      sh.fitAddon = null;
+    }
+  }
+
+  function updateShellStatusUI() {
+    const pill = document.getElementById("sf-shell-pill");
+    const restartBtn = document.getElementById("sf-shell-restart");
+    const st = state.shells.status;
+    if (pill) {
+      const map = {
+        connected: ["sf-shell-pill-ok", "&#9679; Connected"],
+        connecting: ["sf-shell-pill-wait", "&#9679; Connecting"],
+        exited: ["sf-shell-pill-exit", "&#9679; Exited"],
+        disconnected: ["sf-shell-pill-off", "&#9679; Disconnected"],
+      };
+      const [cls, label] = map[st] || map.disconnected;
+      pill.className = `sf-shell-pill ${cls}`;
+      pill.innerHTML = label;
+    }
+    if (restartBtn) {
+      restartBtn.style.display = (st === "exited" || st === "disconnected") ? "" : "none";
+    }
+  }
+
+  function attachActiveShell() {
+    detachShellClient();
+    const active = state.shells.list.find((s) => s.id === state.shells.activeId);
+    if (!active) {
+      state.shells.status = "disconnected";
+      return;
+    }
+    const host = document.getElementById("sf-shell-xterm");
+    if (!host || !window.Terminal) return;
+
+    const term = new window.Terminal({
+      cursorBlink: true,
+      fontSize: 13,
+      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+      theme: { background: "#0b1024", foreground: "#e2e8f0", cursor: "#e2e8f0" },
+      convertEol: false,
+      scrollback: 5000,
+    });
+    const fitAddon = window.FitAddon ? new window.FitAddon.FitAddon() : null;
+    if (fitAddon) term.loadAddon(fitAddon);
+    term.open(host);
+    if (fitAddon) fitAddon.fit();
+
+    state.shells.xterm = term;
+    state.shells.fitAddon = fitAddon;
+    state.shells.status = active.status === "exited" ? "exited" : "connecting";
+    updateShellStatusUI();
+
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${window.location.host}/ws/terminals/${encodeURIComponent(active.id)}`;
+    const ws = new WebSocket(wsUrl);
+    state.shells.ws = ws;
+
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== "keydown") return true;
+      const key = ev.key.toLowerCase();
+      if ((ev.ctrlKey || ev.metaKey) && key === "c" && (ev.shiftKey || term.hasSelection())) {
+        const sel = term.getSelection();
+        if (sel) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          copyText(sel).then((ok) => {
+            showToast(ok ? "Copied selection" : "Copy failed");
+            term.focus();
+          });
+        }
+        return false;
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && key === "v") {
+        ev.preventDefault();
+        if (navigator.clipboard && navigator.clipboard.readText) {
+          navigator.clipboard.readText().then((txt) => {
+            if (txt && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: "input", data: txt }));
+            }
+          }).catch(() => {});
+        }
+        return false;
+      }
+      return true;
+    });
+
+    const sendResize = () => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "resize", rows: term.rows, cols: term.cols }));
+      }
+    };
+
+    ws.onopen = () => {
+      if (state.shells.ws !== ws) return;
+      state.shells.status = "connected";
+      updateShellStatusUI();
+      sendResize();
+      term.focus();
+    };
+    ws.onmessage = (ev) => {
+      if (state.shells.ws !== ws) return;
+      if (typeof ev.data === "string") {
+        term.write(ev.data.replace(MOUSE_TRACKING_RE, ""));
+      }
+    };
+    ws.onclose = async () => {
+      if (state.shells.ws !== ws) return;
+      await loadShells(false);
+      const cur = state.shells.list.find((s) => s.id === active.id);
+      state.shells.status = cur && cur.status === "exited" ? "exited" : "disconnected";
+      updateShellStatusUI();
+    };
+
+    term.onData((data) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "input", data }));
+      }
+    });
+
+    if (typeof ResizeObserver !== "undefined") {
+      const obs = new ResizeObserver(() => {
+        if (fitAddon) fitAddon.fit();
+        sendResize();
+      });
+      obs.observe(host);
+      state.shells.resizeObs = obs;
+    }
+  }
+
+  async function createShell() {
+    const res = await api("/api/terminals", { method: "POST", body: JSON.stringify({}) });
+    if (!res.ok) {
+      showToast(res.data?.detail || "Failed to create terminal");
+      return;
+    }
+    state.shells.list.push(res.data);
+    state.shells.activeId = res.data.id;
+    render();
+    attachActiveShell();
+  }
+
+  function selectShell(sessionId) {
+    if (state.shells.activeId === sessionId) return;
+    state.shells.activeId = sessionId;
+    render();
+    attachActiveShell();
+  }
+
+  async function closeShell(sessionId) {
+    const idx = state.shells.list.findIndex((s) => s.id === sessionId);
+    const res = await api(`/api/terminals/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+    if (!res.ok) {
+      showToast(res.data?.detail || "Failed to close terminal");
+      return;
+    }
+    state.shells.list = state.shells.list.filter((s) => s.id !== sessionId);
+    if (state.shells.activeId === sessionId) {
+      detachShellClient();
+      const next = state.shells.list[Math.min(idx, state.shells.list.length - 1)] || null;
+      state.shells.activeId = next ? next.id : null;
+    }
+    render();
+    if (state.shells.activeId) attachActiveShell();
+  }
+
+  async function renameShell(sessionId) {
+    const cur = state.shells.list.find((s) => s.id === sessionId);
+    if (!cur) return;
+    const next = window.prompt("Rename terminal tab:", cur.name);
+    if (!next || !next.trim() || next.trim() === cur.name) return;
+    const res = await api(`/api/terminals/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: next.trim() }),
+    });
+    if (!res.ok) {
+      showToast(res.data?.detail || "Rename failed");
+      return;
+    }
+    cur.name = res.data.name;
+    // Update labels in DOM without disrupting live xterm.
+    const tabLabel = document.querySelector(`[data-shell-label="${CSS.escape(sessionId)}"]`);
+    if (tabLabel) tabLabel.textContent = cur.name;
+    const headName = document.getElementById("sf-shell-active-name");
+    if (headName && state.shells.activeId === sessionId) headName.textContent = cur.name;
+  }
+
+  async function restartShell(sessionId) {
+    const res = await api(`/api/terminals/${encodeURIComponent(sessionId)}/restart`, { method: "POST" });
+    if (!res.ok) {
+      showToast(res.data?.detail || "Restart failed");
+      return;
+    }
+    const idx = state.shells.list.findIndex((s) => s.id === sessionId);
+    if (idx >= 0) state.shells.list[idx] = res.data;
+    attachActiveShell();
+  }
+
+  function renderLayoutHtml(contentHtml) {
+    const isPipes = state.view === "dashboard" || state.view === "editor";
+    const isTerms = state.view === "terminals";
+    const isAnalytics = state.view === "analytics";
+    const crumb = isTerms
+      ? "Sandfab Terminals"
+      : isAnalytics
+        ? "Analytics"
+        : state.view === "editor"
+          ? `Pipelines / ${state.editor.isNew ? "New" : esc(state.editor.originalName)}`
+          : "Pipelines";
+
+    return `
+      <aside class="sf-sidebar" aria-label="Primary navigation">
+        <div>
+          <div class="sf-sidebar-brand">
+            <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+              <polygon points="12,2 21,7 21,17 12,22 3,17 3,7" fill="none" stroke="currentColor" stroke-width="2"/>
+              <circle cx="12" cy="12" r="3" fill="currentColor"/>
+            </svg>
+            <span>Sandfab</span>
+          </div>
+          <nav class="sf-nav">
+            <a href="/pipelines" class="sf-nav-item ${isPipes ? "active" : ""}" data-nav="/pipelines">
+              <span class="sf-nav-icon">&#8883;</span>
+              <span>Pipelines</span>
+            </a>
+            <a href="/terminals" class="sf-nav-item ${isTerms ? "active" : ""}" data-nav="/terminals">
+              <span class="sf-nav-icon">&gt;_</span>
+              <span>Sandfab Terminals</span>
+            </a>
+            <a href="/analytics" class="sf-nav-item ${isAnalytics ? "active" : ""}" data-nav="/analytics">
+              <span class="sf-nav-icon">&#9783;</span>
+              <span>Analytics</span>
+            </a>
+          </nav>
+        </div>
+        <div class="sf-sidebar-foot" id="sidebar-sse-status">
+          <span class="sf-dot ${state.sseConnected ? "sf-dot-ok" : "sf-dot-warn"}"></span>
+          <span>${state.sseConnected ? "Connected" : "Connecting&hellip;"}</span>
+        </div>
+      </aside>
+      <div class="sf-main">
+        <div class="sf-topbar">
+          <span>Workspace</span>
+          <span>/</span>
+          <strong>${crumb}</strong>
+        </div>
+        <main class="sf-content">
+          ${contentHtml}
+        </main>
+      </div>
+    `;
+  }
+
+  function renderTerminalsHtml() {
+    const sh = state.shells;
+    const active = sh.list.find((s) => s.id === sh.activeId) || null;
+    const statusMap = {
+      connected: ["sf-shell-pill-ok", "&#9679; Connected"],
+      connecting: ["sf-shell-pill-wait", "&#9679; Connecting"],
+      exited: ["sf-shell-pill-exit", "&#9679; Exited"],
+      disconnected: ["sf-shell-pill-off", "&#9679; Disconnected"],
+    };
+    const [pillCls, pillLabel] = statusMap[sh.status] || statusMap.disconnected;
+
+    return `
+      <div class="sf-page-head">
+        <h1 class="sf-page-title">Sandfab Terminals</h1>
+        <p class="sf-page-sub">Open an interactive shell in the Sandfab environment (e.g. authenticate CLIs, edit files, or debug).</p>
+      </div>
+
+      <div class="sf-term-tabs" role="tablist" aria-label="Terminal instances">
+        ${sh.list.map((s) => `
+          <div class="sf-term-tab ${s.id === sh.activeId ? "active" : ""}" role="tab" aria-selected="${s.id === sh.activeId}" data-shell-select="${esc(s.id)}" title="Double-click to rename">
+            <span class="bf-mono">&gt;_</span>
+            <span data-shell-label="${esc(s.id)}">${esc(s.name)}</span>
+            <button class="sf-term-tab-close" data-shell-close="${esc(s.id)}" title="Close terminal" aria-label="Close ${esc(s.name)}">&times;</button>
+          </div>
+        `).join("")}
+        <button class="sf-term-add" id="sf-shell-add" title="New terminal instance" aria-label="New terminal">+</button>
+      </div>
+
+      ${active ? `
+        <section class="sf-shell-card" id="sf-shell-card" aria-label="Interactive terminal">
+          <div class="sf-shell-head">
+            <div class="sf-shell-meta">
+              <span class="bf-mono">&gt;_</span>
+              <span id="sf-shell-active-name">${esc(active.name)}</span>
+              <span class="sf-shell-sep">|</span>
+              <span class="sf-shell-pill ${pillCls}" id="sf-shell-pill">${pillLabel}</span>
+            </div>
+            <div class="bf-actions">
+              <button class="sf-shell-btn" id="sf-shell-restart" style="${(sh.status === "exited" || sh.status === "disconnected") ? "" : "display:none;"}">&#8635; Restart</button>
+            </div>
+          </div>
+          <div class="sf-shell-viewport" id="sf-shell-xterm"></div>
+          <div class="sf-shell-foot">
+            <span>&gt;_ Interactive shell &middot; <span class="bf-mono">${esc(active.cwd)}</span></span>
+            <span>Double-click a tab to rename &middot; Sessions persist when switching views</span>
+          </div>
+        </section>
+      ` : `
+        <div class="bf-shell">
+          <div class="bf-empty">
+            No active terminal sessions. Click <strong>+</strong> above to open an interactive shell.
+          </div>
+        </div>
+      `}
+    `;
+  }
+
+  function renderAnalyticsHtml() {
+    return `
+      <div class="sf-page-head">
+        <h1 class="sf-page-title">Analytics</h1>
+        <p class="sf-page-sub">Pipeline insights and telemetry.</p>
+      </div>
+      <div class="sf-analytics-card">
+        <span class="sf-analytics-badge">TODO</span>
+        <h2>OpenUI Analytics</h2>
+        <p>Placeholder view &mdash; OpenUI analytics will be wired in here.</p>
+      </div>
+    `;
+  }
+
+  function render() {
+    let inner = "";
+    if (state.view === "dashboard") {
+      document.title = "Sandfab — Pipelines";
+      inner = renderDashboardHtml();
+    } else if (state.view === "editor") {
+      document.title = `Sandfab — ${state.editor.isNew ? "New Pipeline" : state.editor.originalName}`;
+      inner = renderEditorHtml();
+    } else if (state.view === "terminals") {
+      document.title = "Sandfab — Terminals";
+      inner = renderTerminalsHtml();
+    } else if (state.view === "analytics") {
+      document.title = "Sandfab — Analytics";
+      inner = renderAnalyticsHtml();
+    }
+    appEl.innerHTML = renderLayoutHtml(inner);
+    if (
+      state.view === "dashboard" &&
+      state.term.open &&
+      state.term.mode === "log" &&
+      state.term.logHasRaw &&
+      !state.term.logQuery.trim()
+    ) {
+      mountHistoricalXterm(state.term.logContent);
     }
   }
 
   // -- Event delegation --------------------------------------------------
 
   appEl.addEventListener("click", async (ev) => {
-    const t = ev.target.closest("button, a, th, .ed-job, .bf-pipe-cell");
+    const t = ev.target.closest("button, a, th, .ed-job, .bf-pipe-cell, .sf-term-tab");
     if (!t) {
       if (state.openMenu !== null || state.editor.openStageMenu !== null) {
         state.openMenu = null;
         state.editor.openStageMenu = null;
         render();
       }
+      return;
+    }
+
+    if (t.dataset.nav) {
+      ev.preventDefault();
+      navigate(t.dataset.nav);
+      return;
+    }
+    if (t.id === "sf-shell-add") { await createShell(); return; }
+    if (t.dataset.shellClose) {
+      ev.stopPropagation();
+      await closeShell(t.dataset.shellClose);
+      return;
+    }
+    if (t.dataset.shellSelect) {
+      selectShell(t.dataset.shellSelect);
+      return;
+    }
+    if (t.id === "sf-shell-restart") {
+      if (state.shells.activeId) await restartShell(state.shells.activeId);
       return;
     }
 
@@ -1299,6 +1728,13 @@
     }
     if (ev.target.id && ev.target.id.startsWith("ed-")) {
       state.editor.dirty = true;
+    }
+  });
+
+  appEl.addEventListener("dblclick", async (ev) => {
+    const tab = ev.target.closest(".sf-term-tab");
+    if (tab && tab.dataset.shellSelect && !ev.target.closest(".sf-term-tab-close")) {
+      await renameShell(tab.dataset.shellSelect);
     }
   });
 
