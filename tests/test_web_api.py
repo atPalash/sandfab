@@ -1,0 +1,491 @@
+"""Tests for the Sandfab web dashboard API, WebSocket terminal, and SSE stream."""
+
+import importlib
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from sandfab import config, registry, runner
+from sandfab.states import PipelineStatus
+
+
+def _sample_pipeline(name: str = "api-service", script: list[str] | None = None) -> dict:
+    return {
+        "name": name,
+        "stages": ["build", "test"],
+        "jobs": [
+            {
+                "name": "compile",
+                "stage": "build",
+                "script": script or ["echo built > out.txt", "echo build-ok"],
+                "output": "out.txt",
+            },
+            {
+                "name": "unit",
+                "stage": "test",
+                "script": ["echo prev=$PREV", "echo test-ok"],
+                "output": None,
+            },
+        ],
+        "secrets": ["API_TOKEN"],
+    }
+
+
+def _poll_until(predicate, timeout: float = 10.0, interval: float = 0.05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        val = predicate()
+        if val:
+            return val
+        time.sleep(interval)
+    raise AssertionError("condition not met within timeout")
+
+
+class WebApiTest(unittest.TestCase):
+    def setUp(self):
+        self._prev_env = os.environ.get("SANDFAB_WORK_ROOT")
+        self._tmp = tempfile.TemporaryDirectory()
+        os.environ["SANDFAB_WORK_ROOT"] = self._tmp.name
+        importlib.reload(config)
+        registry.definitions.clear()
+        registry.runs.clear()
+
+        from sandfab import web
+
+        self._web = web
+        self.app = web.create_app()
+        self.client_cm = TestClient(self.app)
+        self.client = self.client_cm.__enter__()
+
+    def tearDown(self):
+        for run in list(registry.runs.values()):
+            for stage in run.stages:
+                for job in stage.jobs:
+                    if job.pty is not None:
+                        try:
+                            job.pty.kill()
+                        except Exception:
+                            pass
+                        job.pty.close()
+            if getattr(run, "timer", None) is not None:
+                run.timer.cancel()
+            if getattr(run, "task", None) is not None:
+                run.task.cancel()
+        self.client_cm.__exit__(None, None, None)
+        registry.definitions.clear()
+        registry.runs.clear()
+        if self._prev_env is None:
+            os.environ.pop("SANDFAB_WORK_ROOT", None)
+        else:
+            os.environ["SANDFAB_WORK_ROOT"] = self._prev_env
+        importlib.reload(config)
+        self._tmp.cleanup()
+
+    # -- UI routes ---------------------------------------------------------
+
+    def test_spa_routes_serve_html(self):
+        for path in ("/", "/pipelines", "/pipelines/api-service/edit"):
+            resp = self.client.get(path)
+            self.assertEqual(resp.status_code, 200, path)
+            self.assertIn("text/html", resp.headers["content-type"])
+
+    # -- #1 & #2: List & Create --------------------------------------------
+
+    def test_list_empty_ignores_bundled_examples(self):
+        resp = self.client.get("/api/pipelines")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["pipelines"], [])
+        self.assertEqual(body["kpis"]["total"], 0)
+
+    def test_create_list_filter_and_sort(self):
+        r1 = self.client.post("/api/pipelines", json=_sample_pipeline("beta-svc"))
+        self.assertEqual(r1.status_code, 201)
+        self.assertTrue((config.DEFINITIONS_ROOT / "beta-svc.yml").is_file())
+
+        r2 = self.client.post("/api/pipelines", json=_sample_pipeline("alpha-svc"))
+        self.assertEqual(r2.status_code, 201)
+
+        # Duplicate create rejected with 409.
+        r_dup = self.client.post("/api/pipelines", json=_sample_pipeline("alpha-svc"))
+        self.assertEqual(r_dup.status_code, 409)
+
+        # Default sort: name asc.
+        listing = self.client.get("/api/pipelines?sort=name&order=asc").json()
+        self.assertEqual([p["name"] for p in listing["pipelines"]], ["alpha-svc", "beta-svc"])
+        self.assertEqual(listing["kpis"]["total"], 2)
+        self.assertEqual(listing["kpis"]["idle"], 2)
+        self.assertEqual(listing["pipelines"][0]["status"], "IDLE")
+
+        # Descending sort.
+        desc = self.client.get("/api/pipelines?sort=name&order=desc").json()
+        self.assertEqual([p["name"] for p in desc["pipelines"]], ["beta-svc", "alpha-svc"])
+
+        # Search query ?q=.
+        searched = self.client.get("/api/pipelines?q=alpha").json()
+        self.assertEqual([p["name"] for p in searched["pipelines"]], ["alpha-svc"])
+
+        # Status filter ?status=.
+        running_only = self.client.get("/api/pipelines?status=running").json()
+        self.assertEqual(running_only["pipelines"], [])
+        idle_only = self.client.get("/api/pipelines?status=idle").json()
+        self.assertEqual(len(idle_only["pipelines"]), 2)
+
+    def test_create_validates_names_and_stage_job_limits(self):
+        # Unsafe name.
+        bad_name = _sample_pipeline("../escape")
+        self.assertEqual(self.client.post("/api/pipelines", json=bad_name).status_code, 422)
+
+        # Too many jobs (>5) in a single stage.
+        too_many = {
+            "name": "overloaded",
+            "stages": ["build"],
+            "jobs": [
+                {"name": f"j{i}", "stage": "build", "script": ["true"]}
+                for i in range(6)
+            ],
+            "secrets": [],
+        }
+        self.assertEqual(self.client.post("/api/pipelines", json=too_many).status_code, 422)
+
+        # Empty stage (0 jobs).
+        empty_stage = {
+            "name": "empty-stage",
+            "stages": ["build", "test"],
+            "jobs": [{"name": "j1", "stage": "build", "script": ["true"]}],
+            "secrets": [],
+        }
+        self.assertEqual(self.client.post("/api/pipelines", json=empty_stage).status_code, 422)
+
+    # -- #3 & #4: Get & Update (PUT) ---------------------------------------
+
+    def test_get_and_put_pipeline(self):
+        self.client.post("/api/pipelines", json=_sample_pipeline("api-service"))
+
+        got = self.client.get("/api/pipelines/api-service")
+        self.assertEqual(got.status_code, 200)
+        data = got.json()
+        self.assertEqual(data["name"], "api-service")
+        self.assertEqual(data["status"], "IDLE")
+        self.assertFalse(data["is_active"])
+        self.assertEqual(data["secrets"], ["API_TOKEN"])
+
+        # 404 on unknown pipeline.
+        self.assertEqual(self.client.get("/api/pipelines/missing").status_code, 404)
+
+        # Update in place.
+        updated = _sample_pipeline("api-service", script=["echo updated"])
+        updated["secrets"] = ["NEW_SECRET"]
+        put = self.client.put("/api/pipelines/api-service", json=updated)
+        self.assertEqual(put.status_code, 200)
+
+        reloaded = self.client.get("/api/pipelines/api-service").json()
+        self.assertEqual(reloaded["secrets"], ["NEW_SECRET"])
+        self.assertEqual(reloaded["jobs"][0]["script"], ["echo updated"])
+
+        # Renaming via PUT succeeds when target name is available.
+        renamed = _sample_pipeline("different-name", script=["echo renamed"])
+        ren = self.client.put("/api/pipelines/api-service", json=renamed)
+        self.assertEqual(ren.status_code, 200)
+        self.assertEqual(ren.json()["name"], "different-name")
+        self.assertFalse((config.DEFINITIONS_ROOT / "api-service.yml").exists())
+        self.assertTrue((config.DEFINITIONS_ROOT / "different-name.yml").is_file())
+        self.assertEqual(self.client.get("/api/pipelines/api-service").status_code, 404)
+        self.assertEqual(
+            self.client.get("/api/pipelines/different-name").json()["jobs"][0]["script"],
+            ["echo renamed"],
+        )
+
+        # Renaming onto an existing pipeline returns 409.
+        self.client.post("/api/pipelines", json=_sample_pipeline("taken-name"))
+        conflict = self.client.put(
+            "/api/pipelines/different-name", json=_sample_pipeline("taken-name")
+        )
+        self.assertEqual(conflict.status_code, 409)
+
+    # -- #5: Duplicate -----------------------------------------------------
+
+    def test_duplicate_pipeline(self):
+        self.client.post("/api/pipelines", json=_sample_pipeline("svc"))
+
+        d1 = self.client.post("/api/pipelines/svc/duplicate")
+        self.assertEqual(d1.status_code, 201)
+        self.assertEqual(d1.json()["name"], "svc-copy")
+        self.assertTrue((config.DEFINITIONS_ROOT / "svc-copy.yml").is_file())
+
+        # Second duplicate auto-increments to svc-copy-2.
+        d2 = self.client.post("/api/pipelines/svc/duplicate")
+        self.assertEqual(d2.status_code, 201)
+        self.assertEqual(d2.json()["name"], "svc-copy-2")
+
+        # Explicit target name.
+        d3 = self.client.post("/api/pipelines/svc/duplicate", json={"name": "svc-custom"})
+        self.assertEqual(d3.status_code, 201)
+        self.assertEqual(d3.json()["name"], "svc-custom")
+
+        # Explicit collision returns 409.
+        d_col = self.client.post("/api/pipelines/svc/duplicate", json={"name": "svc-custom"})
+        self.assertEqual(d_col.status_code, 409)
+
+    # -- #6: Delete --------------------------------------------------------
+
+    def test_delete_idle_and_block_when_running(self):
+        self.client.post("/api/pipelines", json=_sample_pipeline("disposable"))
+        res = self.client.delete("/api/pipelines/disposable")
+        self.assertIn(res.status_code, (200, 204))
+        self.assertFalse((config.DEFINITIONS_ROOT / "disposable.yml").exists())
+
+        # Create a slow pipeline, start it, and verify DELETE returns 409.
+        slow = {
+            "name": "busy-pipe",
+            "stages": ["run"],
+            "jobs": [{"name": "wait", "stage": "run", "script": ["sleep 30"]}],
+            "secrets": [],
+        }
+        self.client.post("/api/pipelines", json=slow)
+        self.assertEqual(self.client.post("/api/pipelines/busy-pipe/run").status_code, 200)
+        _poll_until(lambda: self.client.get("/api/pipelines/busy-pipe").json()["is_active"])
+
+        blocked = self.client.delete("/api/pipelines/busy-pipe")
+        self.assertEqual(blocked.status_code, 409)
+
+        # Clean up via cancel.
+        self.assertEqual(self.client.post("/api/pipelines/busy-pipe/cancel").status_code, 200)
+
+    # -- #7 & #10: Run, Confirm Re-run, and Historical Logs ----------------
+
+    def test_run_confirm_rerun_and_logs(self):
+        self.client.post("/api/pipelines", json=_sample_pipeline("fast"))
+        started = self.client.post("/api/pipelines/fast/run")
+        self.assertEqual(started.status_code, 200)
+
+        def is_success():
+            p = self.client.get("/api/pipelines/fast").json()
+            return p["status"] == "SUCCESS"
+
+        _poll_until(is_success, timeout=10.0)
+
+        # Historical logs + ?q= search.
+        logs = self.client.get("/api/pipelines/fast/stages/build/jobs/compile/logs")
+        self.assertEqual(logs.status_code, 200)
+        self.assertIn("build-ok", logs.json()["content"])
+
+        filtered = self.client.get(
+            "/api/pipelines/fast/stages/build/jobs/compile/logs?q=BUILD-OK"
+        )
+        self.assertEqual(filtered.status_code, 200)
+        self.assertIn("build-ok", filtered.json()["content"])
+
+        # Re-run without confirm -> 409 with needs_confirm=True.
+        warn = self.client.post("/api/pipelines/fast/run")
+        self.assertEqual(warn.status_code, 409)
+        self.assertTrue(warn.json().get("needs_confirm"))
+
+        # Re-run with confirm=True -> succeeds.
+        rerun = self.client.post("/api/pipelines/fast/run", json={"confirm": True})
+        self.assertEqual(rerun.status_code, 200)
+        _poll_until(is_success, timeout=10.0)
+
+    def test_logs_strip_ansi_escape_sequences(self):
+        log_dir = config.CONTROL_ROOT / "ansi-pipe" / "implement" / "code"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "console.log").write_bytes(
+            b"\x1b[34mCopilot\x1b[m \x1b[2;90muses AI.\x1b[m\r\n"
+            b"\x1b[?25l\x1b[26;2H\x1b[0;94mReady\x1b[m\r\n"
+        )
+
+        res = self.client.get("/api/pipelines/ansi-pipe/stages/implement/jobs/code/logs")
+        self.assertEqual(res.status_code, 200)
+        content = res.json()["content"]
+        self.assertNotIn("\x1b", content)
+        self.assertIn("Copilot uses AI.", content)
+        self.assertIn("Ready", content)
+
+        filtered = self.client.get(
+            "/api/pipelines/ansi-pipe/stages/implement/jobs/code/logs?q=Copilot+uses"
+        )
+        self.assertEqual(filtered.status_code, 200)
+        self.assertEqual(filtered.json()["content"], "Copilot uses AI.")
+
+        raw = self.client.get(
+            "/api/pipelines/ansi-pipe/stages/implement/jobs/code/logs?raw=1"
+        )
+        self.assertEqual(raw.status_code, 200)
+        self.assertIn("\x1b[34mCopilot\x1b[m", raw.json()["content"])
+        self.assertIn("\x1b[26;2H", raw.json()["content"])
+
+    # -- #8 & #9: Cancel and Resume ----------------------------------------
+
+    def test_cancel_active_run(self):
+        slow = {
+            "name": "cancellable",
+            "stages": ["run"],
+            "jobs": [{"name": "sleeper", "stage": "run", "script": ["sleep 30"]}],
+            "secrets": [],
+        }
+        self.client.post("/api/pipelines", json=slow)
+
+        # Cancel before running -> 409.
+        self.assertEqual(self.client.post("/api/pipelines/cancellable/cancel").status_code, 409)
+
+        self.assertEqual(self.client.post("/api/pipelines/cancellable/run").status_code, 200)
+        _poll_until(
+            lambda: self.client.get("/api/pipelines/cancellable").json()["status"] == "RUNNING"
+        )
+
+        res = self.client.post("/api/pipelines/cancellable/cancel")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(
+            self.client.get("/api/pipelines/cancellable").json()["status"],
+            "CANCELLED",
+        )
+
+    def test_resume_timedout_run(self):
+        pipe = {
+            "name": "resumable",
+            "stages": ["run"],
+            "jobs": [{"name": "step", "stage": "run", "script": ["sleep 2", "echo done"]}],
+            "secrets": [],
+        }
+        self.client.post("/api/pipelines", json=pipe)
+
+        # Resume when not timed out -> 409.
+        self.assertEqual(self.client.post("/api/pipelines/resumable/resume").status_code, 409)
+
+        with patch.object(config, "TIMEOUT_SECONDS", 1):
+            self.assertEqual(self.client.post("/api/pipelines/resumable/run").status_code, 200)
+            _poll_until(
+                lambda: self.client.get("/api/pipelines/resumable").json()["status"] == "TIMEDOUT",
+                timeout=5.0,
+            )
+
+        with patch.object(config, "TIMEOUT_SECONDS", 30):
+            res = self.client.post("/api/pipelines/resumable/resume")
+            self.assertEqual(res.status_code, 200)
+            _poll_until(
+                lambda: self.client.get("/api/pipelines/resumable").json()["status"] == "SUCCESS",
+                timeout=10.0,
+            )
+
+    # -- #11: WebSocket Terminal (live PTY + stdin + resize) ---------------
+
+    def test_ws_terminal_streams_and_accepts_stdin_and_resize(self):
+        interactive = {
+            "name": "interactive",
+            "stages": ["ask"],
+            "jobs": [
+                {
+                    "name": "prompt",
+                    "stage": "ask",
+                    "script": ['echo "READY"', 'read -r ans', 'echo "ANSWER:$ans"'],
+                }
+            ],
+            "secrets": [],
+        }
+        self.client.post("/api/pipelines", json=interactive)
+        self.assertEqual(self.client.post("/api/pipelines/interactive/run").status_code, 200)
+
+        collected = ""
+        with self.client.websocket_connect(
+            "/ws/pipelines/interactive/stages/ask/jobs/prompt/terminal"
+        ) as ws:
+            # Resize should be accepted cleanly.
+            ws.send_text(json.dumps({"type": "resize", "rows": 30, "cols": 100}))
+
+            # Wait for READY prompt, then send stdin.
+            deadline = time.monotonic() + 8.0
+            sent_input = False
+            while time.monotonic() < deadline and "ANSWER:hello" not in collected:
+                msg = ws.receive_text()
+                collected += msg
+                if "READY" in collected and not sent_input:
+                    ws.send_text(json.dumps({"type": "input", "data": "hello\n"}))
+                    sent_input = True
+
+        self.assertIn("READY", collected)
+        self.assertIn("ANSWER:hello", collected)
+        _poll_until(
+            lambda: self.client.get("/api/pipelines/interactive").json()["status"] == "SUCCESS",
+            timeout=5.0,
+        )
+
+    # -- #12: SSE Events ---------------------------------------------------
+
+    def test_sse_events_initial_snapshot(self):
+        self.client.post("/api/pipelines", json=_sample_pipeline("sse-pipe"))
+        with self.client.stream("GET", "/api/events?once=1") as resp:
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("text/event-stream", resp.headers["content-type"])
+            lines = [line for line in resp.iter_lines() if line.startswith("data:")]
+        self.assertTrue(len(lines) >= 1)
+        payload = json.loads(lines[0].removeprefix("data:").strip())
+        self.assertIn("pipelines", payload)
+        self.assertEqual([p["name"] for p in payload["pipelines"]], ["sse-pipe"])
+
+    # -- Persisted status sync with CLI ------------------------------------
+
+    def test_persisted_status_synced_both_ways(self):
+        self.client.post("/api/pipelines", json=_sample_pipeline("synced"))
+        # Simulate a prior CLI run recorded on disk while registry.runs is empty.
+        config.RUNS_ROOT.mkdir(parents=True, exist_ok=True)
+        (config.RUNS_ROOT / "synced.json").write_text(
+            json.dumps(
+                {
+                    "name": "synced",
+                    "status": "SUCCESS",
+                    "session": "sandfab-synced",
+                    "updated": time.time(),
+                    "stages": [
+                        {"name": "build", "status": "SUCCESS", "jobs": [{"name": "compile", "status": "SUCCESS"}]},
+                        {"name": "test", "status": "SUCCESS", "jobs": [{"name": "unit", "status": "SUCCESS"}]},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        listing = self.client.get("/api/pipelines").json()
+        p = listing["pipelines"][0]
+        self.assertEqual(p["status"], "SUCCESS")
+        self.assertEqual(p["completed_stages"], 2)
+
+        # Running from web also updates runs/<name>.json on disk.
+        self.assertEqual(self.client.post("/api/pipelines/synced/run").status_code, 200)
+        _poll_until(
+            lambda: self.client.get("/api/pipelines/synced").json()["status"] == "SUCCESS",
+            timeout=10.0,
+        )
+        on_disk = json.loads((config.RUNS_ROOT / "synced.json").read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["status"], "SUCCESS")
+        self.assertEqual(on_disk["session"], "web")
+
+    def test_stale_web_running_status_reconciles_to_orphaned(self):
+        self.client.post("/api/pipelines", json=_sample_pipeline("restarted"))
+        config.RUNS_ROOT.mkdir(parents=True, exist_ok=True)
+        (config.RUNS_ROOT / "restarted.json").write_text(
+            json.dumps(
+                {
+                    "name": "restarted",
+                    "status": "RUNNING",
+                    "session": "web",
+                    "updated": time.time(),
+                    "stages": [
+                        {"name": "build", "status": "RUNNING", "jobs": [{"name": "compile", "status": "RUNNING"}]},
+                        {"name": "test", "status": "PENDING", "jobs": [{"name": "unit", "status": "PENDING"}]},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        p = self.client.get("/api/pipelines/restarted").json()
+        self.assertEqual(p["status"], "ORPHANED")
+        self.assertFalse(p["is_active"])
+
+
+if __name__ == "__main__":
+    unittest.main()
