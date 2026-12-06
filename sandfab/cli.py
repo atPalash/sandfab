@@ -174,6 +174,27 @@ def _print_status_tree(data: dict) -> None:
         print(f"  {stage['name']}\t{stage['status']}")
         for job in stage.get("jobs", []):
             print(f"    {job['name']}\t{job['status']}")
+            if job["status"] == "FAILED":
+                log = (
+                    config.CONTROL_ROOT
+                    / data["name"]
+                    / stage["name"]
+                    / job["name"]
+                    / "console.log"
+                )
+                print(f"      log: {log}")
+                try:
+                    with log.open("rb") as stream:
+                        stream.seek(0, os.SEEK_END)
+                        size = stream.tell()
+                        stream.seek(max(0, size - 8192))
+                        lines = stream.read().decode(
+                            "utf-8", errors="replace"
+                        ).splitlines()[-2:]
+                    for line in lines:
+                        print(f"        {line}")
+                except OSError as exc:
+                    print(f"        unable to read log: {exc}")
 
 
 async def _run_with_status(run: runner.RunState, start_index: int,

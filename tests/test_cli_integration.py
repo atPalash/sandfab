@@ -91,6 +91,15 @@ class CliIntegrationTest(unittest.TestCase):
         self.assertIn("demo: FAILED", result.stdout)
         self.assertNotIn("should-not-run", result.stdout)
 
+        status = self._run("demo", "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn(
+            "log: "
+            f"{self.root}/.sandfab/demo/build/build/console.log",
+            status.stdout,
+        )
+        self.assertIn("bad", status.stdout)
+
     def test_invalid_target_returns_user_facing_error(self):
         result = self._run("missing", "run")
 
