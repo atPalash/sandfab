@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
     gnupg \
+    jq \
     procps \
     python3 \
     python3-venv \
@@ -80,6 +81,29 @@ RUN curl -fsSL \
 # needed at run time. Authenticate at run time via social login.
 RUN su sandfab -c 'curl -fsSL https://cli.kiro.dev/install | HOME=/home/sandfab bash'
 ENV PATH=/home/sandfab/.local/bin:$PATH
+
+# GitLab CLI (`glab`): issues and merge requests from jobs. Not in Ubuntu 22.04's
+# apt, so install the pinned release .deb. Authenticate at run time with
+# `glab auth login` (token stored in the sandfab user's HOME).
+ARG GLAB_VERSION=1.58.0
+RUN curl -fsSL -o /tmp/glab.deb \
+      "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_amd64.deb" \
+    && dpkg -i /tmp/glab.deb \
+    && rm -f /tmp/glab.deb \
+    && su sandfab -c 'HOME=/home/sandfab glab config set git_protocol https -g'
+# GitHub CLI (`gh`): issues and pull requests from jobs. Pinned release .deb;
+# authenticate at run time with `gh auth login`.
+ARG GH_VERSION=2.80.0
+RUN curl -fsSL -o /tmp/gh.deb \
+      "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.deb" \
+    && dpkg -i /tmp/gh.deb \
+    && rm -f /tmp/gh.deb
+
+# Let git use the CLIs' logins over HTTPS, so users only run `glab auth login` /
+# `gh auth login` once (no tokens in the YAML or .git/config). Each helper stays
+# silent for hosts it has no login for, so git then falls back to prompting.
+RUN git config --system --add credential.helper '!glab auth git-credential' \
+    && git config --system --add credential.https://github.com.helper '!gh auth git-credential'
 
 # Engine code and bundled example pipelines (read-only under /opt); PYTHONPATH
 # makes the package importable. Normalize permissions: source files may carry
