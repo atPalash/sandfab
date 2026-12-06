@@ -1,0 +1,52 @@
+# sandfab — Podman Compose deployment (reference).
+#
+# Mirrors ./sandfab.sh: one long-lived, keep-alive container with a writable
+# root (so jobs can sudo + install packages) and the sandfab-work named volume
+# at /home/sandfab/work as the only persistent store. Host safety comes from
+# rootless Podman + keep-id userns and the absence of read-write host mounts.
+#
+# There is no web server in this MVP — the pipeline view is rendered in the
+# terminal. The container just stays alive; you exec in to run pipelines.
+#
+# Usage (Podman):
+#   podman compose up -d --build                      # build image + start
+#   podman compose exec -it sandfab sandfab demo run  # run a pipeline (TTY)
+#   podman compose exec -i  sandfab sandfab list       # list pipelines
+#   podman compose down                                # stop + remove (volume kept)
+#   podman compose down -v                             # also delete the work volume
+#
+# NOTE: `keep-id` userns is Podman-only; this file assumes rootless Podman.
+
+services:
+  sandfab:
+    build:
+      context: .
+    image: sandfab:latest
+    container_name: sandfab
+
+    # Rootless Podman maps the host user onto uid/gid 1000 (the image's sandfab
+    # user); the process runs as that user. This userns remap — NOT a read-only
+    # rootfs — is what keeps the host safe: in-container root (via sudo) is only
+    # the unprivileged host user, and no read-write host bind mounts are added,
+    # so the container cannot write host files.
+    userns_mode: "keep-id:uid=1000,gid=1000"
+    user: "1000:1000"
+
+    # The container root is writable so jobs can `sudo apt-get install ...`.
+    # Those changes persist for this long-lived container's life and reset on
+    # rebuild. The sandfab-work named volume is the only PERSISTENT store.
+
+    volumes:
+      - sandfab-work:/home/sandfab/work
+      # Optional: expose the repo's example pipelines read-only at startup.
+      # - ./examples:/home/sandfab/work/definitions:ro
+
+    environment:
+      HOME: /home/sandfab
+      SANDFAB_WORK_ROOT: /home/sandfab/work
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    restart: unless-stopped
+
+volumes:
+  sandfab-work:

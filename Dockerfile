@@ -1,100 +1,129 @@
 FROM ubuntu:22.04
 
-# Build arguments
 ARG DEBIAN_FRONTEND=noninteractive
 
-# Install general dev tooling + web terminal
+# Base: the Python runtime, a venv builder, bash, CA certs, procps, and sudo.
+# sudo lets jobs install packages at run time (apt-get update is stripped, so a
+# job runs `sudo apt-get update` first). The container root is writable; the
+# host stays protected by rootless Podman + --userns=keep-id, not by a
+# read-only rootfs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
+    bash \
     ca-certificates \
-    clangd \
-    cmake \
     curl \
-    debianutils \
-    dos2unix \
-    file \
-    jq \
-    fontconfig \
-    g++ \
-    gcc \
-    gdb \
     git \
-    iputils-ping \
-    less \
-    libacl1 \
-    libsecret-1-0 \
+    gnupg \
+    jq \
     procps \
-    locales \
-    net-tools \
-    ninja-build \
-    openjdk-17-jdk \
-    openssh-client \
-    pylint \
     python3 \
-    python3-pip \
     python3-venv \
-    ripgrep \
-    socat \
+    tmux \
     sudo \
-    ttyd \
     unzip \
-    vim \
-    wget \
-    xz-utils \
-    zstd \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-RUN apt-get upgrade -y --no-install-recommends \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
-# Configure locale to en_US.UTF-8
-RUN echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen && \
-    locale-gen en_US.UTF-8
-ENV LANG=en_US.UTF-8
-ENV LC_ALL=en_US.UTF-8
-
-# Trust corporate TLS-inspection proxy CAs (synced into certs/ by sandfab.sh build)
-COPY certs/ /usr/local/share/ca-certificates/
+# Corporate (GE) root CAs: this network uses a TLS-intercepting proxy whose CA
+# the clean Ubuntu image does not trust, so HTTPS to NodeSource / npm / kiro.dev
+# fails. Add the CAs to the system trust store before any HTTPS build step.
+COPY certs/*.crt /usr/local/share/ca-certificates/
 RUN update-ca-certificates
-ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
-    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
-    REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
-    PIP_CERT=/etc/ssl/certs/ca-certificates.crt
+# Node/npm use their own bundle, not the system store, so point them at ours.
+ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 
-# Node.js 22 (Ubuntu's nodejs is too old for Copilot CLI) + Copilot CLI
+# Fixed non-root user; rootless podman maps the host user onto it with
+# --userns=keep-id:uid=1000,gid=1000. Passwordless sudo lets jobs install
+# packages; under the user namespace, in-container root is still only the
+# unprivileged host user, so this grants no host access.
+RUN groupadd -g 1000 sandfab \
+    && useradd -u 1000 -g 1000 -m -s /bin/bash sandfab \
+    && echo 'sandfab ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/sandfab \
+    && chmod 0440 /etc/sudoers.d/sandfab
+
+# Python venv for the engine; pip installs the pinned requirements into it.
+COPY requirements.txt /tmp/requirements.txt
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
+ENV PATH=/opt/venv/bin:$PATH
+ENV HOME=/home/sandfab
+ENV SANDFAB_WORK_ROOT=/home/sandfab/work
+
+# --- AI CLIs (for testing jobs that call AI tools) -----------------------
+# GitHub Copilot CLI (invoked as `copilot`) needs Node.js 22+; install it from
+# NodeSource, then the npm package globally. Requires a GitHub account with a
+# Copilot subscription and a `copilot` login at run time.
+ARG CLAUDE_CODE_VERSION=2.1.337
+ARG CAVEMAN_VERSION=v5.1.0
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && npm install -g @github/copilot \
+    && npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Python venv for the factory pipeline runner
-COPY factory/requirements.txt /tmp/factory-requirements.txt
-RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/factory-requirements.txt \
-    && rm /tmp/factory-requirements.txt
-ENV PATH=/opt/venv/bin:$PATH
+# Caveman installs its complete client integrations (skills, commands, hooks,
+# and agents) for the terminal clients already present in this image.
+RUN curl -fsSL \
+      "https://raw.githubusercontent.com/JuliusBrussee/caveman/${CAVEMAN_VERSION}/install.sh" \
+      -o /tmp/caveman-install.sh \
+    && chmod 0755 /tmp/caveman-install.sh \
+    && mkdir -p /tmp/caveman-npm-cache \
+    && chown -R sandfab:sandfab /tmp/caveman-npm-cache \
+    && su sandfab -c \
+       "HOME=/home/sandfab NPM_CONFIG_CACHE=/tmp/caveman-npm-cache \
+        bash /tmp/caveman-install.sh \
+        --only claude --only copilot --only kiro --non-interactive" \
+    && rm -rf /tmp/caveman-install.sh /tmp/caveman-npm-cache
 
-COPY sandfab.sh /usr/local/bin/sandfab
-RUN chmod 755 /usr/local/bin/sandfab
+# Kiro CLI (standalone binary, invoked as `kiro-cli`). The official installer is
+# a remote script; install it into the sandfab user's ~/.local so no root is
+# needed at run time. Authenticate at run time via social login.
+RUN su sandfab -c 'curl -fsSL https://cli.kiro.dev/install | HOME=/home/sandfab bash'
+ENV PATH=/home/sandfab/.local/bin:$PATH
 
-# Fixed non-root user; rootless podman maps the host user onto it with
-# --userns=keep-id:uid=1000,gid=1000
-RUN groupadd -g 1000 sandfab \
-    && useradd -u 1000 -g 1000 -m -s /bin/bash sandfab \
-    && echo "sandfab ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+# GitLab CLI (`glab`): issues and merge requests from jobs. Not in Ubuntu 22.04's
+# apt, so install the pinned release .deb. Authenticate at run time with
+# `glab auth login` (token stored in the sandfab user's HOME).
+ARG GLAB_VERSION=1.58.0
+RUN curl -fsSL -o /tmp/glab.deb \
+      "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_amd64.deb" \
+    && dpkg -i /tmp/glab.deb \
+    && rm -f /tmp/glab.deb \
+    && su sandfab -c 'HOME=/home/sandfab glab config set git_protocol https -g'
+# GitHub CLI (`gh`): issues and pull requests from jobs. Pinned release .deb;
+# authenticate at run time with `gh auth login`.
+ARG GH_VERSION=2.80.0
+RUN curl -fsSL -o /tmp/gh.deb \
+      "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.deb" \
+    && dpkg -i /tmp/gh.deb \
+    && rm -f /tmp/gh.deb
 
-# Factory code (read-only); its data (pipelines.json, runs/) goes to ~/factory
-COPY factory /opt/factory
-RUN mkdir -p /home/sandfab/work && chown 1000:1000 /home/sandfab/work
+# Let git use the CLIs' logins over HTTPS, so users only run `glab auth login` /
+# `gh auth login` once (no tokens in the YAML or .git/config). Each helper stays
+# silent for hosts it has no login for, so git then falls back to prompting.
+RUN git config --system --add credential.helper '!glab auth git-credential' \
+    && git config --system --add credential.https://github.com.helper '!gh auth git-credential'
 
-# Set working directory to user home
+# Engine code and bundled example pipelines (read-only under /opt); PYTHONPATH
+# makes the package importable. Normalize permissions: source files may carry
+# restrictive host modes (0600), which the non-root sandfab user could not read
+# under --userns=keep-id. Make the tree world-readable; drop copied bytecode.
+COPY sandfab /opt/sandfab/sandfab
+COPY examples /opt/sandfab/examples
+RUN find /opt/sandfab/sandfab -name __pycache__ -type d -prune -exec rm -rf {} + \
+    && chmod -R a+rX /opt/sandfab 
+ENV PYTHONPATH=/opt/sandfab
+ENV PYTHONDONTWRITEBYTECODE=1
+
+# `sandfab` command wrapper so jobs/users run `sandfab <name> run`.
+RUN printf '#!/bin/sh\nexec python3 -m sandfab.cli "$@"\n' > /usr/local/bin/sandfab \
+    && chmod 0755 /usr/local/bin/sandfab
+
 WORKDIR /home/sandfab
-
-# Switch to non-root user
 USER sandfab
 
-CMD ["sandfab", "start"]
+# No web server: the container is a long-lived host you exec into and run
+# `sandfab <pipeline> run` in your terminal. Interactive runs use tmux so
+# Ctrl-A then d detaches without stopping the pipeline. Keep it alive.
+CMD ["sleep", "infinity"]

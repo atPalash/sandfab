@@ -1,0 +1,48 @@
+# Interactive Copilot session, followed by Claude and Kiro reviews.
+# Authenticate inside the container; login state is stored in its HOME:
+#   ./sandfab.sh shell
+#   copilot      # GitHub login (needs a Copilot subscription)
+#   kiro-cli     # social login
+#   claude       # authenticate with your Claude account
+# After Copilot exits, the job exports the full chat to answer.md.
+# Re-run reviews without re-chatting:
+#   ./sandfab.sh demo-ai run --from-stage review
+# Each stage receives the cleaned, redacted logs of all earlier stages via
+# $CONTEXT (one file) and $CONTEXT_DIR/<stage>/<job>.log; `output:` replaces a
+# job's noisy terminal log with a clean file in that context.
+name: demo-ai
+stages:
+  - prepare
+  - ask
+  - review
+  - report
+jobs:
+  - name: question
+    stage: prepare
+    script:
+      - echo "What is solar eclipse?"
+
+  - name: copilot
+    stage: ask
+    output: answer.md
+    script:
+      - COPILOT_ALLOW_ALL=true copilot -i "/caveman $PREV" || echo "Copilot exited; exporting the conversation."
+      - COPILOT_ALLOW_ALL=true copilot --continue -p "The interactive Q&A is complete. Do not add a new answer; reply only with 'Transcript exported.'" -s --no-color --share answer.md > /dev/null
+      - test -s answer.md || { echo "Copilot transcript export failed." >&2; exit 1; }
+
+  - name: claude-review
+    stage: review
+    script:
+      - >-
+        claude -p "/caveman-review: $(cat "$CONTEXT")"
+
+  - name: kiro-review
+    stage: review
+    script:
+      - >-
+        kiro-cli chat --no-interactive --trust-all-tools "/caveman-review: $(cat "$CONTEXT")"
+
+  - name: report
+    stage: report
+    script:
+      - cat "$CONTEXT" | tee report.txt

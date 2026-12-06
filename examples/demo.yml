@@ -1,0 +1,46 @@
+# Watchable demo pipeline: 3 sequential stages, parallel jobs within a stage,
+# and a cross-stage artifact read. Short sleeps make the progression visible in
+# the terminal dashboard. Uses only shell builtins + coreutils in the image.
+#
+# Each job's cwd is /home/sandfab/work/pipeline/demo/<stage>/<job>, so a later
+# stage reaches an earlier job's output by relative path.
+name: demo
+stages:
+  - build
+  - test
+  - deploy
+jobs:
+  - name: compile
+    stage: build
+    script:
+      - echo "compiling sources..."
+      - sleep 3
+      - echo "v1.0.0" > artifact.txt
+      - echo "built artifact.txt"
+  - name: assets
+    stage: build
+    script:
+      - echo "bundling assets..."
+      - sleep 2
+      - echo "assets ready"
+
+  - name: unit
+    stage: test
+    script:
+      - echo "running unit tests against the build artifact..."
+      - sleep 3
+      - echo "artifact version:" && cat ../../build/compile/artifact.txt
+      - echo "unit tests passed"
+  - name: lint
+    stage: test
+    script:
+      - echo "linting..."
+      - sleep 2
+      - echo "no lint errors"
+
+  - name: deploy
+    stage: deploy
+    script:
+      - echo "deploying $(cat ../../build/compile/artifact.txt)..."
+      - sleep 2
+      - echo "deployed"

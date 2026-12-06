@@ -1,0 +1,57 @@
+# Fix issues in a GitLab repo that lives inside the container: `glab` for issues
+# and the merge request, plain git over HTTPS for the working copy.
+#
+# Setup (once, from ./sandfab.sh shell; keep the repo on the persistent volume).
+# The image already makes git use glab's login over HTTPS, so only authenticate:
+#   glab auth login --hostname <host> --git-protocol https --token <token>   # api scope
+#   git clone https://<host>/group/repo.git ~/work/repos/myrepo
+# glab stores its token in ~/.config/glab-cli, which is not on the persistent
+# volume, so repeat after a container rebuild. Raw console.log is not redacted:
+# never echo the token.
+# Each stage receives earlier stages' logs via $CONTEXT / $CONTEXT_DIR / $PREV.
+#   ./sandfab.sh fix-repo run --from-stage verify
+name: fix-repo
+stages:
+  - analyze
+  - implement
+  - verify
+  - mr
+jobs:
+  - name: find-issues
+    stage: analyze
+    script:
+      - cd /home/sandfab/work/dev/sandfab
+      - glab issue list --label sandfab -O json | jq '[.[] | {title, description}]'
+
+  - name: code
+    stage: implement
+    output: changes.patch   # the clean diff, not the TUI log, becomes context
+    script:
+      - job_dir=$PWD
+      - cd /home/sandfab/work/dev/sandfab
+      - git checkout -B feat/auto
+      - >-
+        COPILOT_ALLOW_ALL=true copilot -i "Implement the feature. $(cat "$CONTEXT")"
+      - git diff > "$job_dir/changes.patch"
+
+  - name: review
+    stage: verify
+    script:
+      - >-
+        claude -p "Review this patch for bugs. $(cat "$CONTEXT_DIR/implement/code.log")"
+
+  - name: open-mr
+    stage: mr
+    script:
+      - cd /home/sandfab/work/dev/sandfab
+      - git config user.name "sandfab"
+      - git config user.email "sandfab@users.noreply.local"
+      - git add -A
+      - >-
+        git diff --cached --quiet || git commit -m "fix: resolve open issues"
+      - git push -u origin feat/auto
+      - >-
+        glab mr view feat/auto >/dev/null 2>&1 ||
+        glab mr create --source-branch feat/auto --target-branch main
+        --title "fix: resolve open issues"
+        --description "$(cat "$CONTEXT_DIR/verify/review.log")" --yes

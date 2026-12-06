@@ -1,100 +1,135 @@
 #!/usr/bin/env bash
-# Build and run the sandfab container with plain podman (no compose provider needed).
-#   ./sandfab.sh build   build the image
-#   ./sandfab.sh up      start the container with the factory web UI + web terminal
-#   ./sandfab.sh shell   open a bash shell in the running container
-#   ./sandfab.sh down    stop and remove the container (home volume is kept)
-#   ./sandfab.sh reset   down + delete the home volume (Copilot login, ~/work, runs)
+# Build and run the sandfab container with plain podman (no compose needed).
+#   ./sandfab.sh build        build the image
+#   ./sandfab.sh up           start the long-lived container (no web server)
+#   ./sandfab.sh add <src> [dest]  copy a file/dir into the work volume (no rebuild)
+#   ./sandfab.sh <name> run   run a pipeline in your terminal (interactive)
+#   ./sandfab.sh <name> status show pipeline run status
+#   ./sandfab.sh <name> attach reattach to a detached pipeline
+#   ./sandfab.sh <name> cancel cancel a running pipeline
+#   ./sandfab.sh <name> duplicate <new-name> duplicate a pipeline definition
+#   ./sandfab.sh list         list available pipelines
+#   ./sandfab.sh shell        open a bash shell in the running container
+#   ./sandfab.sh down         stop and remove the container (work volume kept)
+#   ./sandfab.sh reset        down + delete the work volume (all runs/outputs)
 #
 # SANDFAB_IMAGE selects the image (e.g. a registry image after `podman pull`).
-# HOST_READ_DIR (default: the directory you run this from) is mounted read-only at
-# /host. It must not contain other mounts: podman 5.4 has no recursive read-only
-# bind, so submounts would stay writable; `up` refuses such directories.
-# Networking: the container has its own private network. Only two ports are
-# published: `up` takes the first two consecutive free host ports between
-# SANDFAB_PORT (default 8000) and 9000 and maps them to the factory web UI
-# (container port 8000) and the web terminal (container port 8001). They are
-# reachable from the network; both require SANDFAB_PASSWORD (default gehealthcare).
-# SANDFAB_HOSTNAME (default: hostname -f) is the host name shown in the printed URLs.
 #
-# The image also contains this script; `sandfab start` is the container's main process.
+# There is no browser UI in this MVP: the pipeline view is rendered in the
+# terminal. `up` starts a keep-alive container; `<name> run` execs into it and runs
+# `sandfab <name> run` with an interactive TTY. Press Ctrl-A then d in the
+# dashboard to detach the whole pipeline without stopping it; use
+# `sandfab <name> status` or `sandfab <name> attach` afterward.
+#
+# Filesystem: the container root is writable so jobs can `sudo` and install
+# packages; those changes persist for the life of this long-lived container and
+# reset on the next build/up. The only PERSISTENT store is the named volume
+# sandfab-work mounted at /home/sandfab/work (the engine's HOME). The host is
+# protected by rootless podman + --userns=keep-id, not by a read-only rootfs:
+# no read-write host bind mounts are added, so the container cannot write host
+# files.
 set -euo pipefail
 
 NAME=sandfab
-VOLUME=sandfab-home
+VOLUME=sandfab-work
 IMAGE=${SANDFAB_IMAGE:-sandfab:latest}
-SANDFAB_PORT=${SANDFAB_PORT:-8000}
-PORT_MAX=9000
-FACTORY_PORT=8000
-TERMINAL_PORT=8001
-SANDFAB_PASSWORD=${SANDFAB_PASSWORD:-gehealthcare}
 
 usage() {
-    sed -n '2,7p' "$0"
-    exit 1
+    sed -n '2,10p' "$0"
+    exit "${1:-1}"
 }
+
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "help" ]; then
+    usage 0
+fi
 
 build() {
     cd "$(dirname "$0")"
-    rm -rf certs && mkdir -p certs
-    find /usr/local/share/ca-certificates -name '*.crt' -exec cp {} certs/ \; 2>/dev/null || true
+    podman image prune -f
     podman build -t "$IMAGE" .
 }
 
-port_in_use() {
-    ss -Htln "sport = :$1" | grep -q .
-}
-
-# Print the first port P in [SANDFAB_PORT, PORT_MAX) where P and P+1 are both free.
-free_port_pair() {
-    local p
-    for ((p = SANDFAB_PORT; p < PORT_MAX; p++)); do
-        if ! port_in_use "$p" && ! port_in_use $((p + 1)); then
-            echo "$p"
-            return
-        fi
-    done
-    echo "no two consecutive free ports between $SANDFAB_PORT and $PORT_MAX" >&2
-    return 1
-}
-
-check_read_dir() {
-    if findmnt -rn -o TARGET | grep -q "^${HOST_READ_DIR%/}/"; then
-        echo "Refusing: $HOST_READ_DIR contains other mounts that would stay writable:" >&2
-        findmnt -rn -o TARGET | grep "^${HOST_READ_DIR%/}/" | head -5 >&2
-        exit 1
-    fi
-}
-
 up() {
-    HOST_READ_DIR=$(realpath "${HOST_READ_DIR:-$PWD}")
-    check_read_dir
-
-    local factory_port terminal_port
-    factory_port=$(free_port_pair)
-    terminal_port=$((factory_port + 1))
-
-    local ssh_args=()
-    if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ]; then
-        ssh_args=(-v "$SSH_AUTH_SOCK:/run/ssh-agent.sock" -e SSH_AUTH_SOCK=/run/ssh-agent.sock)
-    fi
     podman run -d --name "$NAME" \
         --userns=keep-id:uid=1000,gid=1000 \
         --user 1000:1000 \
-        -p "$factory_port:$FACTORY_PORT" -p "$terminal_port:$TERMINAL_PORT" \
-        --shm-size 2g \
-        --cap-drop SYS_ADMIN --cap-drop SYS_MODULE --cap-drop SYS_PTRACE --cap-drop DAC_READ_SEARCH \
-        -v "$HOST_READ_DIR":/host:ro \
-        -v "$VOLUME":/home/sandfab \
-        "${ssh_args[@]}" \
-        -e SANDFAB_PASSWORD="$SANDFAB_PASSWORD" \
+        -v "$VOLUME":/home/sandfab/work \
+        -e HOME=/home/sandfab \
+        -e SANDFAB_WORK_ROOT=/home/sandfab/work \
+        -e PYTHONDONTWRITEBYTECODE=1 \
         "$IMAGE" >/dev/null
+    echo "sandfab is up. Run a pipeline with:"
+    echo "  ./sandfab.sh demo run        (e.g. demo)"
+    echo "  ./sandfab.sh list"
+}
 
-    local host=${SANDFAB_HOSTNAME:-$(hostname -f 2>/dev/null || hostname)}
-    echo "sandfab is up (/host = $HOST_READ_DIR, read-only)"
-    echo "  Factory:  http://$host:$factory_port"
-    echo "  Terminal: http://$host:$terminal_port"
-    echo "  Login:    user sandfab, password $SANDFAB_PASSWORD"
+add() {
+    # Copy a host file OR directory into the persistent work volume, like `cp`.
+    # Existing files are overwritten (update); directories are merged.
+    #   ./sandfab.sh add <src> [dest]
+    #     <src>   host file or directory to copy in
+    #     [dest]  destination DIRECTORY inside the work volume (/home/sandfab/work).
+    #             Relative paths resolve under the work root; the item keeps its
+    #             own basename inside <dest>. Default: a .yml/.yaml FILE lands in
+    #             definitions/ (runnable by name); anything else lands at the work
+    #             root.
+    local src="${1:-}"
+    local dest="${2:-}"
+    if [ -z "$src" ]; then
+        echo "usage: ./sandfab.sh add <src-file-or-dir> [dest-dir-under-work]" >&2
+        exit 1
+    fi
+    if [ ! -e "$src" ]; then
+        echo "no such file or directory: $src" >&2
+        exit 1
+    fi
+    # Default destination directory inside the work volume.
+    if [ -z "$dest" ]; then
+        if [ -f "$src" ]; then
+            case "$src" in
+            *.yml | *.yaml) dest="definitions" ;;
+            esac
+        fi
+        dest="${dest:-.}"
+    fi
+    # Keep the destination strictly inside the work volume: drop any leading
+    # work-root prefix or slash, and refuse paths that climb out with '..'.
+    dest="${dest#/home/sandfab/work/}"
+    dest="${dest#/}"
+    dest="${dest:-.}"
+    case "/$dest/" in
+    */../*) echo "refusing dest with '..': $dest" >&2; exit 1 ;;
+    esac
+    # Stream via tar so files AND directories copy with structure intact, then
+    # extract as the sandfab user (avoids podman-cp ownership quirks under
+    # keep-id). Extracting into <dest> gives cp-into-directory semantics.
+    local base parent
+    base="$(basename "$src")"
+    parent="$(cd "$(dirname "$src")" && pwd)"
+    tar -C "$parent" -cf - "$base" \
+        | podman exec -i -w /home/sandfab/work "$NAME" \
+            bash -c 'mkdir -p "$1" && tar -C "$1" -xf -' _ "$dest"
+    local shown="${dest%/}"
+    [ "$shown" = "." ] && shown=""
+    echo "copied: ${shown:+$shown/}$base"
+    case "$base" in
+    *.yml | *.yaml)
+        if [ "${dest%/}" = "definitions" ]; then
+            echo "run it with:  ./sandfab.sh ${base%.*} run"
+        fi
+        ;;
+    esac
+}
+
+pipeline_command() {
+    local pipeline="$1"
+    local command="$2"
+    shift 2
+    podman exec -it -w /home/sandfab/work "$NAME" sandfab "$pipeline" "$command" "$@"
+}
+
+list_pipelines() {
+    podman exec -i -w /home/sandfab/work "$NAME" sandfab list
 }
 
 shell() {
@@ -103,45 +138,28 @@ shell() {
 
 down() {
     podman rm -f -t 10 "$NAME" >/dev/null 2>&1 || true
-    echo "sandfab stopped and removed (home volume kept)"
+    echo "sandfab stopped and removed (work volume kept)"
 }
 
 reset() {
     podman rm -f -t 10 "$NAME" >/dev/null 2>&1 || true
     podman volume rm -f "$VOLUME" >/dev/null 2>&1 || true
-    echo "sandfab removed and home volume deleted"
+    echo "sandfab removed and work volume deleted"
 }
 
-# --- inside the container ---
-
-start_factory() {
-    # Code runs from the image; pipelines.json and runs/ live in the home volume.
-    (cd /opt/factory && HOST=0.0.0.0 PORT="$FACTORY_PORT" FACTORY_PASSWORD="$SANDFAB_PASSWORD" \
-        FACTORY_DATA_DIR="$HOME/factory" PYTHONDONTWRITEBYTECODE=1 exec python app.py) >"$LOG_DIR/factory.log" 2>&1 &
-}
-
-start_terminal() {
-    local writable=()
-    # ttyd >= 1.7 is read-only unless -W is given; older versions are writable by default.
-    ttyd --help 2>&1 | grep -q -- '--writable' && writable=(-W)
-    (cd "$HOME/work" && exec ttyd -p "$TERMINAL_PORT" -c "sandfab:$SANDFAB_PASSWORD" \
-        "${writable[@]}" -t titleFixed=sandfab bash -l) >"$LOG_DIR/terminal.log" 2>&1 &
-}
-
-start() {
-    LOG_DIR="$HOME/.local/state/sandfab"
-    mkdir -p "$LOG_DIR" "$HOME/work"
-    local git_completion=/usr/share/bash-completion/completions/git
-    grep -qsF "$git_completion" "$HOME/.bashrc" ||
-        echo "[ -f $git_completion ] && . $git_completion" >>"$HOME/.bashrc"
-    trap 'kill $(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
-    start_factory
-    start_terminal
-    sleep infinity &
-    wait
-}
-
-case "${1:-}" in
-build | up | shell | down | reset | start) "$1" ;;
-*) usage ;;
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+build | up | shell | down | reset) "$cmd" ;;
+add) add "$@" ;;
+list) list_pipelines ;;
+*)
+    case "${1:-}" in
+    run | status | attach | cancel | duplicate)
+        pipeline_command "$cmd" "$@"
+        ;;
+    *)
+        usage
+        ;;
+    esac
 esac
