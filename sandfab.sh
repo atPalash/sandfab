@@ -57,6 +57,10 @@ up() {
         --user 1000:1000 \
         -p "127.0.0.1:${port}:8000" \
         -v "$VOLUME":/home/sandfab/work \
+        -v sandfab-copilot:/home/sandfab/.copilot \
+        -v sandfab-claude:/home/sandfab/.claude \
+        -v sandfab-kiro:/home/sandfab/.kiro \
+        -v sandfab-config:/home/sandfab/.config \
         -e HOME=/home/sandfab \
         -e SANDFAB_WORK_ROOT=/home/sandfab/work \
         -e SANDFAB_PORT=8000 \
@@ -129,7 +133,13 @@ pipeline_command() {
     local pipeline="$1"
     local command="$2"
     shift 2
-    podman exec -it -w /home/sandfab/work "$NAME" sandfab "$pipeline" "$command" "$@"
+    local -a env_args=()
+    # Pass a repository-scoped GitLab token only when the caller supplied one.
+    # The token is never written to the image, pipeline definition, or logs.
+    if [ -n "${GITLAB_TOKEN:-}" ]; then
+        env_args=(-e GITLAB_TOKEN)
+    fi
+    podman exec "${env_args[@]}" -it -w /home/sandfab/work "$NAME" sandfab "$pipeline" "$command" "$@"
 }
 
 list_pipelines() {
