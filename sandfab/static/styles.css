@@ -318,6 +318,15 @@ body {
 }
 
 .stage-strip { display: inline-flex; align-items: center; gap: 5px; }
+.stage-hover { position: relative; display: inline-flex; align-items: center; }
+.stage-hover::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 6px;
+}
 .stage-dot {
   display: inline-flex;
   align-items: center;
@@ -333,6 +342,43 @@ body {
   padding: 0;
   font-family: inherit;
 }
+.stage-pop {
+  display: none;
+  position: absolute;
+  top: calc(100% + 5px);
+  right: -8px;
+  z-index: 40;
+  width: min(250px, calc(100vw - 32px));
+  padding: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  text-align: left;
+}
+.stage-hover:hover .stage-pop,
+.stage-hover:focus-within .stage-pop { display: block; }
+.stage-pop-head,
+.stage-job-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.stage-pop-head { padding-bottom: 7px; border-bottom: 1px solid var(--border); }
+.stage-job-list { padding: 4px 0; }
+.stage-job-row { padding: 4px 0; font-size: 12px; overflow-wrap: anywhere; }
+.stage-job-status { font-size: 10px; font-weight: 600; white-space: nowrap; }
+.stage-run-btn {
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--blue);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--blue);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.stage-run-btn:hover { background: color-mix(in srgb, var(--blue) 12%, transparent); }
+.stage-run-note { margin-top: 6px; color: var(--muted); font-size: 11px; }
 .sd-pass { background: color-mix(in srgb, var(--green) 18%, transparent); color: var(--green); }
 .sd-run  { border-style: dashed; color: var(--blue); }
 .sd-warn { color: var(--yellow); }
@@ -373,6 +419,11 @@ body {
   color: var(--blue);
 }
 .menu-item:disabled { opacity: 0.4; cursor: not-allowed; }
+.stage-menu-item { display: none; }
+
+@media (hover: none), (pointer: coarse) {
+  .stage-menu-item { display: block; }
+}
 
 /* Terminal panel */
 .bf-term {

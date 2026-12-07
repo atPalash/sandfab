@@ -239,9 +239,28 @@
     else if (st.status === "TIMEDOUT") { cls = "sd-warn"; label = "&#10074;&#10074;"; }
     else if (st.status === "WAIT") { cls = "sd-warn"; label = "?"; }
     else if (st.status === "RUNNING") { cls = "sd-run"; label = "&#9654;"; }
-    return `<button class="stage-dot ${cls} ${isSel ? "sd-active" : ""}" ` +
+    const jobs = st.jobs.map((job) => {
+      const statusClass = job.status === "SUCCESS" ? "st-passed"
+        : job.status === "FAILED" ? "st-failed"
+          : ["RUNNING", "WAIT", "TIMEDOUT"].includes(job.status) ? "st-running"
+            : "st-idle";
+      return `<div class="stage-job-row"><span>${esc(job.name)}</span>` +
+        `<span class="stage-job-status ${statusClass}">${esc(job.status)}</span></div>`;
+    }).join("");
+    const canRun = !["RUNNING", "TIMEDOUT"].includes(p.status);
+    return `<span class="stage-hover">` +
+      `<button class="stage-dot ${cls} ${isSel ? "sd-active" : ""}" ` +
       `title="${esc(st.name)} (${esc(st.status)})" ` +
-      `data-open-stage="${esc(p.name)}::${esc(st.name)}">${label}</button>`;
+      `aria-label="${esc(st.name)}: ${esc(st.status)}; hover for jobs and actions" ` +
+      `data-open-stage="${esc(p.name)}::${esc(st.name)}">${label}</button>` +
+      `<div class="stage-pop" role="group" aria-label="${esc(st.name)} jobs and actions">` +
+      `<div class="stage-pop-head"><strong>${esc(st.name)}</strong>` +
+      `<span class="stage-job-status ${st.status === "SUCCESS" ? "st-passed" : st.status === "FAILED" ? "st-failed" : "st-idle"}">${esc(st.status)}</span></div>` +
+      `<div class="stage-job-list">${jobs}</div>` +
+      (canRun
+        ? `<button class="stage-run-btn" data-action="resume-stage" data-name="${esc(p.name)}" data-stage="${esc(st.name)}">Rerun stage</button>`
+        : `<div class="stage-run-note">Pipeline is active</div>`) +
+      `</div></span>`;
   }
 
   function primaryActionBtn(p) {
@@ -251,6 +270,15 @@
     if (p.status === "TIMEDOUT") {
       return `<button class="bf-btn bf-btn-sm" data-action="resume" data-name="${esc(p.name)}">Resume</button>`;
     }
+    if (["FAILED", "CANCELLED", "ORPHANED"].includes(p.status)) {
+      const nextStageIndex = p.stages.findIndex((stage) => stage.status !== "SUCCESS");
+      const nextStage = p.stages[nextStageIndex];
+      if (nextStage) {
+        return `<button class="bf-btn bf-btn-sm" data-action="resume-stage" ` +
+          `data-name="${esc(p.name)}" data-stage="${esc(nextStage.name)}" ` +
+          `title="Resume from ${esc(nextStage.name)}">Resume at stage ${nextStageIndex + 1}</button>`;
+      }
+    }
     if (p.status === "FAILED") {
       return `<button class="bf-btn bf-btn-sm" data-action="run" data-name="${esc(p.name)}">Retry</button>`;
     }
@@ -259,29 +287,45 @@
 
   // -- Pipeline actions --------------------------------------------------
 
-  async function handleRun(name) {
+  async function handleRun(name, fromStage = null) {
+    const pipeline = state.pipelines.find((item) => item.name === name);
+    const fromStageIndex = fromStage
+      ? pipeline?.stages.findIndex((stage) => stage.name === fromStage) ?? -1
+      : -1;
+    const requestBody = (confirm) => JSON.stringify({
+      confirm,
+      ...(fromStage ? { from_stage: fromStage } : {}),
+    });
     let res = await api(`/api/pipelines/${encodeURIComponent(name)}/run`, {
       method: "POST",
-      body: JSON.stringify({ confirm: false }),
+      body: requestBody(false),
     });
     if (res.status === 409 && res.data && res.data.needs_confirm) {
-      if (!window.confirm(`Clear previous run of '${name}' and start a new run?`)) return;
+      const prompt = fromStageIndex > 0
+        ? `Clear '${fromStage}' and later stages of '${name}', keeping earlier output?`
+        : fromStage
+          ? `Clear previous run of '${name}' and start from '${fromStage}'?`
+        : `Clear previous run of '${name}' and start a new run?`;
+      if (!window.confirm(prompt)) return;
       res = await api(`/api/pipelines/${encodeURIComponent(name)}/run`, {
         method: "POST",
-        body: JSON.stringify({ confirm: true }),
+        body: requestBody(true),
       });
     }
     if (!res.ok) {
       showToast(res.data?.detail || "Failed to start pipeline");
       return;
     }
-    showToast(`Started ${name}`);
+    showToast(fromStageIndex > 0
+      ? `Resuming ${name} from ${fromStage}`
+      : fromStage ? `Started ${name} from ${fromStage}` : `Started ${name}`);
     await fetchPipelines();
     render();
-    // Auto-open terminal on first stage/job if user has none open
+    // Auto-open the first job of the stage being run.
     const p = state.pipelines.find((x) => x.name === name);
-    if (p && p.stages.length && p.stages[0].jobs.length) {
-      openJobTerminal(name, p.stages[0].name, p.stages[0].jobs[0].name, true);
+    const stage = p?.stages.find((item) => item.name === fromStage) || p?.stages[0];
+    if (stage && stage.jobs.length) {
+      openJobTerminal(name, stage.name, stage.jobs[0].name, true);
     }
   }
 
@@ -772,6 +816,8 @@
                       <div class="menu-pop" role="menu">
                         <button class="menu-item" data-menu-edit="${esc(p.name)}">Edit</button>
                         <button class="menu-item" data-menu-copy="${esc(p.name)}">Copy</button>
+                        ${!["RUNNING", "TIMEDOUT"].includes(p.status) ? p.stages.map((stage, idx) => `<button class="menu-item stage-menu-item" data-action="resume-stage" data-name="${esc(p.name)}" data-stage="${esc(stage.name)}">Start at ${idx + 1}: ${esc(stage.name)}</button>`).join("") : ""}
+                        ${["FAILED", "CANCELLED", "ORPHANED"].includes(p.status) ? `<button class="menu-item" data-action="run" data-name="${esc(p.name)}">Run from start</button>` : ""}
                         ${p.status === "TIMEDOUT" ? `<button class="menu-item st-failed" data-action="cancel" data-name="${esc(p.name)}">Cancel</button>` : ""}
                         <button class="menu-item st-failed" data-menu-delete="${esc(p.name)}" ${p.is_active ? "disabled title='Cannot delete while active'" : ""}>Delete</button>
                       </div>
@@ -1313,7 +1359,7 @@
     const isTerms = state.view === "terminals";
     const isAnalytics = state.view === "analytics";
     const crumb = isTerms
-      ? "Sandfab Terminals"
+      ? "Terminals"
       : isAnalytics
         ? "Analytics"
         : state.view === "editor"
@@ -1337,7 +1383,7 @@
             </a>
             <a href="/terminals" class="sf-nav-item ${isTerms ? "active" : ""}" data-nav="/terminals">
               <span class="sf-nav-icon">&gt;_</span>
-              <span>Sandfab Terminals</span>
+              <span>Terminals</span>
             </a>
             <a href="/analytics" class="sf-nav-item ${isAnalytics ? "active" : ""}" data-nav="/analytics">
               <span class="sf-nav-icon">&#9783;</span>
@@ -1376,7 +1422,7 @@
 
     return `
       <div class="sf-page-head">
-        <h1 class="sf-page-title">Sandfab Terminals</h1>
+        <h1 class="sf-page-title">Terminals</h1>
         <p class="sf-page-sub">Open an interactive shell in the Sandfab environment (e.g. authenticate CLIs, edit files, or debug).</p>
       </div>
 
@@ -1516,6 +1562,7 @@
     if (t.dataset.action) {
       const name = t.dataset.name;
       if (t.dataset.action === "run") await handleRun(name);
+      else if (t.dataset.action === "resume-stage") await handleRun(name, t.dataset.stage);
       else if (t.dataset.action === "resume") await handleResume(name);
       else if (t.dataset.action === "cancel") await handleCancel(name);
       return;

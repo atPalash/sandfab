@@ -31,6 +31,7 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 class RunRequest(BaseModel):
     confirm: bool = False
+    from_stage: str | None = None
 
 
 class DuplicateRequest(BaseModel):
@@ -579,6 +580,28 @@ def create_app() -> FastAPI:
     async def run_pipeline(name: str, body: RunRequest | None = None):
         defn = _load_definition(name)
         confirm = body.confirm if body is not None else False
+        from_stage = body.from_stage if body is not None else None
+        start_index = 0
+        if from_stage is not None:
+            if from_stage not in defn.stages:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"stage '{from_stage}' is not in pipeline '{name}'",
+                )
+            start_index = defn.stages.index(from_stage)
+            missing = [
+                stage for stage in defn.stages[:start_index]
+                if not (config.PIPELINE_ROOT / name / stage).is_dir()
+            ]
+            if missing:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"cannot resume at '{from_stage}': earlier stage(s) "
+                        f"{', '.join(missing)} have no prior output"
+                    ),
+                )
+
         decision = registry.rerun_decision(name, confirm=confirm)
 
         if decision == "block":
@@ -597,15 +620,30 @@ def create_app() -> FastAPI:
                     "needs_confirm": True,
                 },
             )
+        if start_index > 0 and decision == "start" and not confirm:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": f"clear stages from '{from_stage}' onward and resume?",
+                    "needs_confirm": True,
+                },
+            )
         if decision == "clear":
             prev = registry.runs.pop(name, None)
             if prev is not None:
-                runner.clear_run(prev)
+                if start_index > 0:
+                    runner.clear_run_from_stage(prev, start_index)
+                else:
+                    runner.clear_run(prev)
+        elif start_index > 0:
+            runner.clear_stage_trees(name, defn.stages[start_index:])
 
         registry.definitions[name] = defn
         run = runner.build_run(defn)
+        if start_index > 0:
+            runner.mark_prior_stages_complete(run, start_index)
         registry.runs[name] = run
-        runner.start_run(run)
+        runner.start_run(run, start_index=start_index)
         runner.notify_state_change()
         return _serialize_pipeline_summary(defn)
 

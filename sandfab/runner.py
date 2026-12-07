@@ -413,6 +413,27 @@ def clear_run(run: RunState) -> None:
                 job.started.set()
 
 
+def clear_stage_trees(name: str, stages: list[str]) -> None:
+    """Remove only the selected stages' data and control trees."""
+    for stage_name in stages:
+        for root in (config.PIPELINE_ROOT, config.CONTROL_ROOT):
+            target = root / name / stage_name
+            _clear_tree(target, target)
+
+
+def clear_run_from_stage(run: RunState, start_index: int) -> None:
+    """Release an old run and clear data from start_index onward."""
+    for stage in run.stages:
+        for job in stage.jobs:
+            if job.pty is not None:
+                job.pty.close()
+            job.started.set()
+    clear_stage_trees(
+        run.pipeline_name,
+        [stage.name for stage in run.stages[start_index:]],
+    )
+
+
 # -- wait-detection poll ---------------------------------------------------
 
 

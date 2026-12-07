@@ -292,6 +292,77 @@ class WebApiTest(unittest.TestCase):
         self.assertEqual(rerun.status_code, 200)
         _poll_until(is_success, timeout=10.0)
 
+    def test_resume_from_stage_preserves_earlier_outputs(self):
+        marker = config.WORK_ROOT / "allow-verify"
+        pipeline = {
+            "name": "partial-resume",
+            "stages": ["prepare", "compile", "verify", "package", "deploy"],
+            "jobs": [
+                {
+                    "name": "job",
+                    "stage": "prepare",
+                    "script": [
+                        f"echo run >> {config.WORK_ROOT / 'prepare-runs'}",
+                        "echo prepared > artifact.txt",
+                    ],
+                },
+                {
+                    "name": "job",
+                    "stage": "compile",
+                    "script": [
+                        f"echo run >> {config.WORK_ROOT / 'compile-runs'}",
+                        "echo compiled > artifact.txt",
+                    ],
+                },
+                {
+                    "name": "job",
+                    "stage": "verify",
+                    "script": [f'test -f "{marker}"'],
+                },
+                {"name": "job", "stage": "package", "script": ["echo packaged"]},
+                {"name": "job", "stage": "deploy", "script": ["echo deployed"]},
+            ],
+            "secrets": [],
+        }
+        self.client.post("/api/pipelines", json=pipeline)
+
+        missing_output = self.client.post(
+            "/api/pipelines/partial-resume/run",
+            json={"from_stage": "verify", "confirm": True},
+        )
+        self.assertEqual(missing_output.status_code, 409)
+
+        self.assertEqual(self.client.post("/api/pipelines/partial-resume/run").status_code, 200)
+        _poll_until(
+            lambda: self.client.get("/api/pipelines/partial-resume").json()["status"] == "FAILED"
+        )
+
+        prepare_output = config.PIPELINE_ROOT / "partial-resume" / "prepare" / "job" / "artifact.txt"
+        compile_output = config.PIPELINE_ROOT / "partial-resume" / "compile" / "job" / "artifact.txt"
+        self.assertEqual(prepare_output.read_text().strip(), "prepared")
+        self.assertEqual(compile_output.read_text().strip(), "compiled")
+
+        needs_confirm = self.client.post(
+            "/api/pipelines/partial-resume/run", json={"from_stage": "verify"}
+        )
+        self.assertEqual(needs_confirm.status_code, 409)
+        self.assertTrue(needs_confirm.json()["needs_confirm"])
+
+        marker.touch()
+        resumed = self.client.post(
+            "/api/pipelines/partial-resume/run",
+            json={"from_stage": "verify", "confirm": True},
+        )
+        self.assertEqual(resumed.status_code, 200)
+        _poll_until(
+            lambda: self.client.get("/api/pipelines/partial-resume").json()["status"] == "SUCCESS"
+        )
+
+        self.assertEqual(prepare_output.read_text().strip(), "prepared")
+        self.assertEqual(compile_output.read_text().strip(), "compiled")
+        self.assertEqual((config.WORK_ROOT / "prepare-runs").read_text().splitlines(), ["run"])
+        self.assertEqual((config.WORK_ROOT / "compile-runs").read_text().splitlines(), ["run"])
+
     def test_logs_strip_ansi_escape_sequences(self):
         log_dir = config.CONTROL_ROOT / "ansi-pipe" / "implement" / "code"
         log_dir.mkdir(parents=True, exist_ok=True)
