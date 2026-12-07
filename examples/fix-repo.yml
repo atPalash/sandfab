@@ -8,7 +8,9 @@
 # glab stores its token in ~/.config/glab-cli, which is not on the persistent
 # volume, so repeat after a container rebuild. Raw console.log is not redacted:
 # never echo the token.
-# Each stage receives earlier stages' logs via $CONTEXT / $CONTEXT_DIR / $PREV.
+# Each stage receives a compact handoff via $CONTEXT, detailed files via
+# $CONTEXT_DIR, and the previous stage's bounded text via $PREV. Use
+# $CONTEXT_RAW only for deliberate full-transcript debugging.
 #   ./sandfab.sh fix-repo run --from-stage verify
 name: fix-repo
 stages:

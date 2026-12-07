@@ -48,9 +48,9 @@ kiro-cli login
 claude
 
 # GitLab (use the company host and HTTPS)
-glab auth login --hostname gitlab.apps.ge-healthcare.net --git-protocol https --web
+glab auth login --hostname gitlab.apps.ge-healthcare.net --git-protocol https --token <GITLAB_TOKEN>
 glab auth status
-
+git config --global credential.https://gitlab.apps.ge-healthcare.net.helper '!glab auth git-credential'
 # GitHub CLI, if needed by a pipeline
 gh auth login
 ```
@@ -105,6 +105,15 @@ jobs:
 ```
 
 Jobs in a stage run in parallel. Stages run in order. A failed stage skips later stages. The web editor displays the run timeout in minutes; YAML and API values are seconds.
+
+### Stage handoffs
+
+Later stages receive a compact, structured JSON handoff at `$CONTEXT`. It
+contains prior job statuses, declared output names, references to detailed
+per-job context files, and bounded redacted previews. Use
+`$CONTEXT_DIR/<stage>/<job>.log` or declared `output:` files when more detail
+is needed. The redacted full aggregate is available as `$CONTEXT_RAW` for
+debugging and legacy commands; it is not the default AI prompt.
 
 ## Optional CLI
 

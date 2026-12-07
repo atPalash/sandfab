@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import json
 import os
 import tempfile
 import unittest
@@ -371,9 +372,20 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
         pty = run.stages[2].jobs[0].pty
         self.assertEqual(pty.extra_env["MY_SECRET"], "hunter22")
-        text = Path(pty.extra_env["CONTEXT"]).read_text()
+        handoff = json.loads(Path(pty.extra_env["CONTEXT"]).read_text())
+        self.assertEqual(handoff["version"], 1)
+        self.assertEqual(handoff["stage"], "review")
         self.assertEqual(
-            text,
+            handoff["prior_stages"][0]["jobs"][0]["status"], "PENDING"
+        )
+        self.assertEqual(
+            handoff["prior_stages"][0]["jobs"][0]["preview"],
+            "what?\ndone token=*** ***",
+        )
+        self.assertEqual(handoff["prior_stages"][1]["jobs"][0]["output"], "answer.md")
+        raw = Path(pty.extra_env["CONTEXT_RAW"]).read_text()
+        self.assertEqual(
+            raw,
             "[prepare/q]\nwhat?\ndone token=*** ***\n\n[ask/c]\nthe answer\n",
         )
         self.assertEqual(pty.prev_output, "the answer")

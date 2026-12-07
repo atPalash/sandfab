@@ -7,9 +7,9 @@
 # After Copilot exits, the job exports the full chat to answer.md.
 # Re-run reviews without re-chatting:
 #   ./sandfab.sh demo-ai run --from-stage review
-# Each stage receives the cleaned, redacted logs of all earlier stages via
-# $CONTEXT (one file) and $CONTEXT_DIR/<stage>/<job>.log; `output:` replaces a
-# job's noisy terminal log with a clean file in that context.
+# Each stage receives a compact, structured handoff via $CONTEXT and detailed
+# per-job files via $CONTEXT_DIR/<stage>/<job>.log. $CONTEXT_RAW is the
+# redacted aggregate and should be used only when a full transcript is needed.
 name: demo-ai
 stages:
   - prepare

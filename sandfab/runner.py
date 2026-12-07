@@ -165,6 +165,7 @@ async def start_stage(run: RunState, stage: StageState) -> None:
     ctx = context.build_stage_context(run, stage_index)
     extra_env = {
         "CONTEXT": str(ctx.context_file or ""),
+        "CONTEXT_RAW": str(ctx.raw_context_file or ""),
         "CONTEXT_DIR": str(ctx.context_dir or ""),
     }
     for secret in run.secrets:

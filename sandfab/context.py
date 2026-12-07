@@ -1,11 +1,13 @@
-"""Stage-to-stage context: cleaned, redacted logs of every earlier stage.
+"""Stage-to-stage context: compact handoffs plus cleaned, redacted audit logs.
 
 For a stage N, `build_stage_context` snapshots all earlier jobs' output into the
-control tree (`$CONTEXT` file, `$CONTEXT_DIR/<stage>/<job>.log`) and builds the
-tail-capped `$PREV` string for the immediately preceding stage. The raw
-`console.log` is never modified; only the passed copies are cleaned/redacted.
+control tree (`$CONTEXT` handoff, `$CONTEXT_RAW` aggregate, and
+`$CONTEXT_DIR/<stage>/<job>.log`) and builds the tail-capped `$PREV` string for
+the immediately preceding stage. The raw `console.log` is never modified; only
+the passed copies are cleaned/redacted.
 """
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -15,6 +17,7 @@ from sandfab import config
 
 PREV_MAX_BYTES = 64 * 1024
 PREV_JOB_MAX_BYTES = 32 * 1024
+HANDOFF_PREVIEW_MAX_BYTES = 512
 
 _ANSI_RE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC
@@ -40,6 +43,7 @@ _SECRET_PATTERNS = [
 @dataclass
 class StageContext:
     context_file: Path | None = None
+    raw_context_file: Path | None = None
     context_dir: Path | None = None
     prev: str = ""
 
@@ -132,8 +136,34 @@ def build_stage_context(run, stage_index: int) -> StageContext:
 
     all_file = base / "all.log"
     all_file.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+    handoff = {
+        "version": 1,
+        "stage": stage.name,
+        "prior_stages": [
+            {
+                "stage": run.stages[i].name,
+                "jobs": [
+                    {
+                        "name": job.name,
+                        "status": job.status.value,
+                        "output": job.output,
+                        "context_file": f"{job.stage}/{job.name}.log",
+                        "preview": _tail(job_context(job, values), HANDOFF_PREVIEW_MAX_BYTES),
+                    }
+                    for job in run.stages[i].jobs
+                ],
+            }
+            for i in range(stage_index)
+        ],
+        "raw_context_file": "all.log",
+    }
+    handoff_file = base / "handoff.json"
+    handoff_file.write_text(
+        json.dumps(handoff, indent=2, ensure_ascii=True) + "\n", encoding="utf-8"
+    )
     ctx = StageContext(
-        context_file=all_file,
+        context_file=handoff_file,
+        raw_context_file=all_file,
         context_dir=base,
         prev=_tail("\n".join(prev_sections).strip(), PREV_MAX_BYTES),
     )

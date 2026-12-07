@@ -54,6 +54,7 @@ def _job_env(job_data_dir, prev_output: str = "", extra_env=None) -> dict[str, s
         "PREV": prev_output,
         # Paths to the context of all earlier stages (empty on the first stage).
         "CONTEXT": "",
+        "CONTEXT_RAW": "",
         "CONTEXT_DIR": "",
     }
     env.update(extra_env or {})

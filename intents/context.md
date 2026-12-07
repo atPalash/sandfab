@@ -40,14 +40,19 @@ terminal logs and declared outputs; jobs may still read artifacts by path.
 Context is snapshotted when the stage starts, so it is stable for the stage and
 across a timeout resume.
 
-- `$CONTEXT` — path to one file with all earlier stages in order, each job
-  introduced by a `[<stage>/<job>]` header line.
+- `$CONTEXT` — path to a compact `handoff.json` containing the stage name,
+  prior job statuses, declared output names, per-job context file references,
+  and a bounded redacted preview.
+- `$CONTEXT_RAW` — path to the redacted `all.log` aggregate for deliberate
+  debugging or compatibility with tools that require the full transcript.
 - `$CONTEXT_DIR` — directory with one file per earlier job:
   `$CONTEXT_DIR/<stage>/<job>.log`.
 - `$PREV` — existing variable, unchanged in shape: the previous stage's job
   contexts joined by newlines, without headers, tail-capped.
-- The files are uncapped. `$PREV` is tail-capped (32 KB per job, 64 KB total) so it
-  fits the argv/environment budget.
+- Per-job context files and `$CONTEXT_RAW` are retained for audit/debugging.
+  The handoff previews are capped at 512 bytes per job. `$PREV` is
+  tail-capped (32 KB per job, 64 KB total) so it fits the
+  argv/environment budget.
 - Files live under the control tree
   (`/home/sandfab/work/.sandfab/<pipeline>/<stage>/context/`), not in the
   shared job output tree, so job directories stay clean.
@@ -84,13 +89,20 @@ remains the replay source for attach (`terminal.md` §8).
 - There is no isolation between jobs (`terminal.md` §4); a job can still read
   another job's raw log by path.
 
-## 7. Demo (`examples/demo-ai.yml`)
+## 7. Handoff contract
+
+The handoff is metadata first: stages should use `output` files and the
+referenced per-job files when they need detail. They should not pass
+`$CONTEXT_RAW` to every AI invocation. Raw aggregate context is opt-in for
+debugging and legacy consumers only.
+
+## 8. Demo (`examples/demo-ai.yml`)
 
 The `review` and `report` jobs read `$CONTEXT` instead of
 `../../ask/copilot/answer.md` and `../../prepare/question/prompt.txt`. The
 `copilot` job declares `output: answer.md`.
 
-## 8. Module impact
+## 9. Module impact
 
 - `models.py` — `output:` on `JobDef`, `secrets:` on `PipelineDef`, validation.
 - `context.py` (new) — clean, redact, snapshot context; `runner.py` calls it at
