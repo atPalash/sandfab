@@ -44,6 +44,8 @@
       originalName: null,
       name: "",
       secrets: [],
+      scheduleCron: "0 9 * * *",
+      scheduleEnabled: false,
       stages: [], // [{ name, jobs: [{ name, scriptText, output }] }]
       selectedStageIdx: 0,
       selectedJobIdx: 0,
@@ -210,24 +212,35 @@
   // -- Status rendering helpers ------------------------------------------
 
   function statusBadge(p) {
+    let result;
     switch (p.status) {
       case "RUNNING":
-        return `<span class="bf-badge st-running">&#9654; Running</span>` +
+        result = `<span class="bf-badge st-running">&#9654; Running</span>` +
           (p.has_wait ? `<div class="bf-sm st-paused">&#9679; Waiting for input</div>` : "");
+        break;
       case "TIMEDOUT":
-        return `<span class="bf-badge st-paused">&#10074;&#10074; Paused</span>` +
+        result = `<span class="bf-badge st-paused">&#10074;&#10074; Paused</span>` +
           `<div class="bf-sm st-paused">Timeout reached</div>`;
+        break;
       case "SUCCESS":
-        return `<span class="bf-badge st-passed">&#10003; Passed</span>`;
+        result = `<span class="bf-badge st-passed">&#10003; Passed</span>`;
+        break;
       case "FAILED":
-        return `<span class="bf-badge st-failed">&#10005; Failed</span>`;
+        result = `<span class="bf-badge st-failed">&#10005; Failed</span>`;
+        break;
       case "CANCELLED":
-        return `<span class="bf-badge st-idle">&#9632; Cancelled</span>`;
+        result = `<span class="bf-badge st-idle">&#9632; Cancelled</span>`;
+        break;
       case "ORPHANED":
-        return `<span class="bf-badge st-paused">&#9888; Orphaned</span>`;
+        result = `<span class="bf-badge st-paused">&#9888; Orphaned</span>`;
+        break;
       default:
-        return `<span class="bf-badge st-idle">&#9675; Idle</span>`;
+        result = `<span class="bf-badge st-idle">&#9675; Idle</span>`;
     }
+    const scheduled = p.is_scheduled
+      ? `<span class="bf-badge st-scheduled">&#9200; Scheduled</span>`
+      : "";
+    return `<span class="bf-status-inline">${result}${scheduled}</span>`;
   }
 
   function stageDot(p, st, idx) {
@@ -656,6 +669,8 @@
       originalName: null,
       name: "",
       secrets: [],
+      scheduleCron: "0 9 * * *",
+      scheduleEnabled: false,
       stages: [
         {
           name: "build",
@@ -694,6 +709,8 @@
       originalName: d.name,
       name: d.name,
       secrets: Array.isArray(d.secrets) ? d.secrets : [],
+      scheduleCron: d.schedule?.cron || "0 9 * * *",
+      scheduleEnabled: d.schedule?.enabled === true,
       stages,
       selectedStageIdx: 0,
       selectedJobIdx: 0,
@@ -738,6 +755,11 @@
 
     const nameEl = document.getElementById("ed-pipe-name");
     if (nameEl) ed.name = nameEl.value.trim();
+    const cronEl = document.getElementById("ed-schedule-cron");
+    const enabledEl = document.getElementById("ed-schedule-enabled");
+    const scheduleCron = cronEl ? cronEl.value.trim() : ed.scheduleCron;
+    ed.scheduleCron = scheduleCron;
+    ed.scheduleEnabled = enabledEl ? enabledEl.checked : ed.scheduleEnabled;
 
     const secrets = Array.isArray(ed.secrets) ? ed.secrets : [];
 
@@ -758,7 +780,13 @@
       }
     }
 
-    const payload = { name: ed.name, stages, jobs, secrets };
+    const payload = {
+      name: ed.name,
+      stages,
+      jobs,
+      secrets,
+      schedule: scheduleCron ? { cron: scheduleCron, enabled: ed.scheduleEnabled } : null,
+    };
     const url = ed.isNew
       ? "/api/pipelines"
       : `/api/pipelines/${encodeURIComponent(ed.originalName)}`;
@@ -1076,6 +1104,12 @@
             <div class="ed-label">Pipeline name ${ed.isActive ? `<span class="bf-sm">(cannot rename while active)</span>` : ""}</div>
             <input class="ed-input" id="ed-pipe-name" value="${esc(ed.name)}" placeholder="my-pipeline" ${ed.isActive ? "readonly" : ""} />
           </div>
+          <div>
+            <div class="ed-label">Cron schedule</div>
+            <input class="ed-input" id="ed-schedule-cron" value="${esc(ed.scheduleCron)}" placeholder="0 9 * * *" />
+            <div class="bf-sm">UTC; fields are minute, hour, day-of-month, month, day-of-week. Leave blank to disable scheduling. Default: <code>0 9 * * *</code> (daily at 09:00).</div>
+          </div>
+          <label class="ed-label"><input id="ed-schedule-enabled" type="checkbox" ${ed.scheduleEnabled ? "checked" : ""} /> Enabled</label>
         </div>
 
         <div class="ed-grid">

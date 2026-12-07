@@ -9,6 +9,7 @@ import re
 from pathlib import PurePosixPath
 
 import yaml
+from croniter import croniter
 from pydantic import BaseModel
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -48,11 +49,17 @@ class JobDef(BaseModel):
     output: str | None = None
 
 
+class ScheduleDef(BaseModel):
+    cron: str = "0 9 * * *"
+    enabled: bool = False
+
+
 class PipelineDef(BaseModel):
     name: str
     stages: list[str]
     jobs: list[JobDef]
     secrets: list[str] = []
+    schedule: ScheduleDef | None = None
 
 
 def load_pipeline_yaml(path) -> PipelineDef:
@@ -92,6 +99,17 @@ def _validate(definition: PipelineDef) -> None:
     for secret in definition.secrets:
         if not _ENV_NAME_RE.match(secret):
             raise PipelineDefError(f"invalid secret name '{secret}'")
+
+    if definition.schedule is not None:
+        schedule = definition.schedule
+        if not schedule.cron.strip():
+            raise PipelineDefError("schedule cron expression cannot be empty")
+        try:
+            croniter(schedule.cron)
+        except (ValueError, KeyError) as exc:
+            raise PipelineDefError(
+                f"invalid schedule cron expression '{schedule.cron}'"
+            ) from exc
 
     # Stages: non-empty, unique, each safe.
     if len(definition.stages) < 1:

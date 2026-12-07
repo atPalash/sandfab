@@ -198,6 +198,8 @@ body {
 .bf-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 .bf-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; }
 .bf-wrap { flex-wrap: wrap; }
+.bf-status-inline { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.st-scheduled { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 45%, var(--border)); }
 
 .bf-btn {
   display: inline-flex;
