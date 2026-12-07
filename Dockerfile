@@ -14,12 +14,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     gnupg \
     jq \
+    nano \
     procps \
     python3 \
     python3-venv \
     tmux \
     sudo \
     unzip \
+    vim \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 

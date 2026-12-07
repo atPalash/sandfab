@@ -38,6 +38,10 @@ services:
 
     volumes:
       - sandfab-work:/home/sandfab/work
+      - sandfab-copilot:/home/sandfab/.copilot
+      - sandfab-claude:/home/sandfab/.claude
+      - sandfab-kiro:/home/sandfab/.kiro
+      - sandfab-config:/home/sandfab/.config
       # Optional: expose the repo's example pipelines read-only at startup.
       # - ./examples:/home/sandfab/work/definitions:ro
 
@@ -54,3 +58,7 @@ services:
 
 volumes:
   sandfab-work:
+  sandfab-copilot:
+  sandfab-claude:
+  sandfab-kiro:
+  sandfab-config:

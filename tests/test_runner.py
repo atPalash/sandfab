@@ -370,6 +370,7 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
             await start_stage(run, run.stages[2])
 
         pty = run.stages[2].jobs[0].pty
+        self.assertEqual(pty.extra_env["MY_SECRET"], "hunter22")
         text = Path(pty.extra_env["CONTEXT"]).read_text()
         self.assertEqual(
             text,

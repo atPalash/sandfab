@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import yaml
+from croniter import croniter
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,6 +20,7 @@ from sandfab.models import (
     JobDef,
     PipelineDef,
     PipelineDefError,
+    ScheduleDef,
     is_safe_name,
     load_pipeline_yaml,
     validate_pipeline_def,
@@ -31,6 +33,7 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 class RunRequest(BaseModel):
     confirm: bool = False
+    from_stage: str | None = None
 
 
 class DuplicateRequest(BaseModel):
@@ -62,10 +65,11 @@ class PipelinePayload(BaseModel):
     stages: list[str]
     jobs: list[JobDef]
     secrets: list[str] = []
+    timeout: int | None = None
+    schedule: ScheduleDef | None = None
 
 
 # -- definition storage helpers --------------------------------------------
-
 
 def _def_path(name: str) -> Path:
     if not is_safe_name(name):
@@ -118,6 +122,10 @@ def _save_definition_atomic(definition: PipelineDef) -> Path:
     }
     if definition.secrets:
         data["secrets"] = list(definition.secrets)
+    if definition.timeout is not None:
+        data["timeout"] = definition.timeout
+    if definition.schedule is not None:
+        data["schedule"] = definition.schedule.dict(exclude_none=True)
     tmp = path.with_suffix(".yml.tmp")
     tmp.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     os.replace(tmp, path)
@@ -133,6 +141,8 @@ def _validate_payload(payload: PipelinePayload) -> PipelineDef:
             stages=payload.stages,
             jobs=payload.jobs,
             secrets=payload.secrets,
+            timeout=payload.timeout,
+            schedule=payload.schedule,
         )
         return validate_pipeline_def(defn)
     except PipelineDefError as exc:
@@ -217,6 +227,48 @@ def _read_persisted_status(name: str) -> dict | None:
 def _persist_all_runs() -> None:
     for run in list(registry.runs.values()):
         _persist_run_status(run)
+
+
+async def _scheduled_pipeline_loop() -> None:
+    """Start due scheduled pipelines without an external scheduler."""
+    next_runs: dict[str, float] = {}
+    while True:
+        now = time.time()
+        for definition in _list_definitions():
+            schedule = definition.schedule
+            if schedule is None or not schedule.enabled:
+                next_runs.pop(definition.name, None)
+                continue
+            if definition.name not in next_runs:
+                due = croniter(schedule.cron, now).get_next(float)
+                next_runs[definition.name] = due
+            due = next_runs[definition.name]
+            if now < due:
+                continue
+            next_runs[definition.name] = croniter(schedule.cron, now).get_next(float)
+
+            current = registry.runs.get(definition.name)
+            if current is not None and current.status in (
+                PipelineStatus.RUNNING,
+                PipelineStatus.TIMEDOUT,
+            ):
+                continue
+            if current is None:
+                persisted = _read_persisted_status(definition.name)
+                if persisted is not None and persisted.get("status") in (
+                    PipelineStatus.RUNNING.value,
+                    PipelineStatus.TIMEDOUT.value,
+                ):
+                    continue
+            if current is not None:
+                runner.clear_run(current)
+
+            registry.definitions[definition.name] = definition
+            run = runner.build_run(definition)
+            registry.runs[definition.name] = run
+            runner.start_run(run)
+            runner.notify_state_change()
+        await asyncio.sleep(1)
 
 
 # -- state serialization ---------------------------------------------------
@@ -309,6 +361,11 @@ def _serialize_pipeline_summary(defn: PipelineDef) -> dict:
         "name": defn.name,
         "status": status,
         "is_active": is_active,
+        "is_scheduled": bool(defn.schedule and defn.schedule.enabled),
+        "schedule": (
+            defn.schedule.dict(exclude_none=True)
+            if defn.schedule is not None else None
+        ),
         "has_wait": has_wait,
         "stage_count": len(stages_out),
         "job_count": sum(len(s["jobs"]) for s in stages_out),
@@ -402,12 +459,18 @@ def create_app() -> FastAPI:
 
         runner.add_state_listener(_on_state_change)
         wait_task = asyncio.create_task(runner.wait_detection_loop(interval=0.5))
+        schedule_task = asyncio.create_task(_scheduled_pipeline_loop())
         try:
             yield
         finally:
             wait_task.cancel()
+            schedule_task.cancel()
             try:
                 await wait_task
+            except asyncio.CancelledError:
+                pass
+            try:
+                await schedule_task
             except asyncio.CancelledError:
                 pass
             runner.remove_state_listener(_on_state_change)
@@ -463,6 +526,11 @@ def create_app() -> FastAPI:
                 for j in defn.jobs
             ],
             "secrets": list(defn.secrets),
+            "timeout": defn.timeout,
+            "schedule": (
+                defn.schedule.dict(exclude_none=True)
+                if defn.schedule is not None else None
+            ),
             "status": summary["status"],
             "is_active": summary["is_active"],
             "has_wait": summary["has_wait"],
@@ -579,6 +647,28 @@ def create_app() -> FastAPI:
     async def run_pipeline(name: str, body: RunRequest | None = None):
         defn = _load_definition(name)
         confirm = body.confirm if body is not None else False
+        from_stage = body.from_stage if body is not None else None
+        start_index = 0
+        if from_stage is not None:
+            if from_stage not in defn.stages:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"stage '{from_stage}' is not in pipeline '{name}'",
+                )
+            start_index = defn.stages.index(from_stage)
+            missing = [
+                stage for stage in defn.stages[:start_index]
+                if not (config.PIPELINE_ROOT / name / stage).is_dir()
+            ]
+            if missing:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"cannot resume at '{from_stage}': earlier stage(s) "
+                        f"{', '.join(missing)} have no prior output"
+                    ),
+                )
+
         decision = registry.rerun_decision(name, confirm=confirm)
 
         if decision == "block":
@@ -597,15 +687,30 @@ def create_app() -> FastAPI:
                     "needs_confirm": True,
                 },
             )
+        if start_index > 0 and decision == "start" and not confirm:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": f"clear stages from '{from_stage}' onward and resume?",
+                    "needs_confirm": True,
+                },
+            )
         if decision == "clear":
             prev = registry.runs.pop(name, None)
             if prev is not None:
-                runner.clear_run(prev)
+                if start_index > 0:
+                    runner.clear_run_from_stage(prev, start_index)
+                else:
+                    runner.clear_run(prev)
+        elif start_index > 0:
+            runner.clear_stage_trees(name, defn.stages[start_index:])
 
         registry.definitions[name] = defn
         run = runner.build_run(defn)
+        if start_index > 0:
+            runner.mark_prior_stages_complete(run, start_index)
         registry.runs[name] = run
-        runner.start_run(run)
+        runner.start_run(run, start_index=start_index)
         runner.notify_state_change()
         return _serialize_pipeline_summary(defn)
 
