@@ -65,6 +65,7 @@ class PipelinePayload(BaseModel):
     stages: list[str]
     jobs: list[JobDef]
     secrets: list[str] = []
+    timeout: int | None = None
     schedule: ScheduleDef | None = None
 
 
@@ -121,6 +122,8 @@ def _save_definition_atomic(definition: PipelineDef) -> Path:
     }
     if definition.secrets:
         data["secrets"] = list(definition.secrets)
+    if definition.timeout is not None:
+        data["timeout"] = definition.timeout
     if definition.schedule is not None:
         data["schedule"] = definition.schedule.dict(exclude_none=True)
     tmp = path.with_suffix(".yml.tmp")
@@ -138,6 +141,7 @@ def _validate_payload(payload: PipelinePayload) -> PipelineDef:
             stages=payload.stages,
             jobs=payload.jobs,
             secrets=payload.secrets,
+            timeout=payload.timeout,
             schedule=payload.schedule,
         )
         return validate_pipeline_def(defn)
@@ -522,6 +526,7 @@ def create_app() -> FastAPI:
                 for j in defn.jobs
             ],
             "secrets": list(defn.secrets),
+            "timeout": defn.timeout,
             "schedule": (
                 defn.schedule.dict(exclude_none=True)
                 if defn.schedule is not None else None

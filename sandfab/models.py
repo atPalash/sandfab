@@ -59,6 +59,7 @@ class PipelineDef(BaseModel):
     stages: list[str]
     jobs: list[JobDef]
     secrets: list[str] = []
+    timeout: int | None = None
     schedule: ScheduleDef | None = None
 
 
@@ -99,6 +100,9 @@ def _validate(definition: PipelineDef) -> None:
     for secret in definition.secrets:
         if not _ENV_NAME_RE.match(secret):
             raise PipelineDefError(f"invalid secret name '{secret}'")
+
+    if definition.timeout is not None and definition.timeout < 1:
+        raise PipelineDefError("timeout must be at least 1 second")
 
     if definition.schedule is not None:
         schedule = definition.schedule

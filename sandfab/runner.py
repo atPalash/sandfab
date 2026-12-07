@@ -9,6 +9,7 @@ wait-detection poll. Nothing about the web layer lives here.
 """
 
 import asyncio
+import os
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -109,6 +110,7 @@ class RunState:
     status: PipelineStatus = PipelineStatus.RUNNING
     started_at: float = 0.0
     timeout_deadline: float = 0.0
+    timeout_seconds: int = 0
     current_stage_index: int = 0
     task: asyncio.Task | None = None
     timer: asyncio.Task | None = None
@@ -141,7 +143,10 @@ def build_run(definition: PipelineDef) -> RunState:
         ]
         stages.append(StageState(name=stage_name, jobs=jobs))
     return RunState(
-        pipeline_name=definition.name, stages=stages, secrets=list(definition.secrets)
+        pipeline_name=definition.name,
+        stages=stages,
+        secrets=list(definition.secrets),
+        timeout_seconds=definition.timeout or config.TIMEOUT_SECONDS,
     )
 
 
@@ -162,6 +167,10 @@ async def start_stage(run: RunState, stage: StageState) -> None:
         "CONTEXT": str(ctx.context_file or ""),
         "CONTEXT_DIR": str(ctx.context_dir or ""),
     }
+    for secret in run.secrets:
+        value = os.environ.get(secret)
+        if value is not None:
+            extra_env[secret] = value
     for job in stage.jobs:
         if job.pty is not None:
             continue
@@ -285,7 +294,7 @@ def _fire_timeout(run: RunState) -> None:
 
 async def _run_timer(run: RunState) -> None:
     """Sleep out the run's budget, then fire the timeout if still RUNNING."""
-    await asyncio.sleep(config.TIMEOUT_SECONDS)
+    await asyncio.sleep(run.timeout_seconds)
     _fire_timeout(run)
 
 

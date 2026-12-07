@@ -44,6 +44,7 @@
       originalName: null,
       name: "",
       secrets: [],
+      timeoutMinutes: 60,
       scheduleCron: "0 9 * * *",
       scheduleEnabled: false,
       stages: [], // [{ name, jobs: [{ name, scriptText, output }] }]
@@ -669,6 +670,7 @@
       originalName: null,
       name: "",
       secrets: [],
+      timeoutMinutes: 60,
       scheduleCron: "0 9 * * *",
       scheduleEnabled: false,
       stages: [
@@ -709,6 +711,9 @@
       originalName: d.name,
       name: d.name,
       secrets: Array.isArray(d.secrets) ? d.secrets : [],
+      timeoutMinutes: Number.isInteger(d.timeout) && d.timeout > 0
+        ? Math.max(1, Math.ceil(d.timeout / 60))
+        : 60,
       scheduleCron: d.schedule?.cron || "0 9 * * *",
       scheduleEnabled: d.schedule?.enabled === true,
       stages,
@@ -757,6 +762,10 @@
     if (nameEl) ed.name = nameEl.value.trim();
     const cronEl = document.getElementById("ed-schedule-cron");
     const enabledEl = document.getElementById("ed-schedule-enabled");
+    const timeoutEl = document.getElementById("ed-timeout-minutes");
+    const timeoutMinutes = timeoutEl ? Number(timeoutEl.value) : ed.timeoutMinutes;
+    const timeoutSeconds = Math.round(timeoutMinutes * 60);
+    ed.timeoutMinutes = timeoutMinutes;
     const scheduleCron = cronEl ? cronEl.value.trim() : ed.scheduleCron;
     ed.scheduleCron = scheduleCron;
     ed.scheduleEnabled = enabledEl ? enabledEl.checked : ed.scheduleEnabled;
@@ -785,6 +794,7 @@
       stages,
       jobs,
       secrets,
+      timeout: timeoutSeconds,
       schedule: scheduleCron ? { cron: scheduleCron, enabled: ed.scheduleEnabled } : null,
     };
     const url = ed.isNew
@@ -1108,8 +1118,13 @@
             <div class="ed-label">Cron schedule</div>
             <input class="ed-input" id="ed-schedule-cron" value="${esc(ed.scheduleCron)}" placeholder="0 9 * * *" />
             <div class="bf-sm">UTC; fields are minute, hour, day-of-month, month, day-of-week. Leave blank to disable scheduling. Default: <code>0 9 * * *</code> (daily at 09:00).</div>
+            <div class="ed-schedule-row"><input id="ed-schedule-enabled" type="checkbox" ${ed.scheduleEnabled ? "checked" : ""} /><label class="ed-label" for="ed-schedule-enabled">Enabled</label></div>
           </div>
-          <label class="ed-label"><input id="ed-schedule-enabled" type="checkbox" ${ed.scheduleEnabled ? "checked" : ""} /> Enabled</label>
+          <div>
+            <div class="ed-label">Run timeout (minutes)</div>
+            <input class="ed-input" id="ed-timeout-minutes" type="number" min="1" step="1" value="${esc(ed.timeoutMinutes)}" />
+            <div class="bf-sm">The pipeline is marked timed out if it runs longer than this limit.</div>
+          </div>
         </div>
 
         <div class="ed-grid">
