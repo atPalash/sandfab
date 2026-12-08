@@ -59,29 +59,6 @@ Close the terminal when finished. Copilot, Kiro, Claude, GitLab, and GitHub cred
 
 Git jobs use HTTPS. Keep environment values and tokens in the persistent `.config` environment file, then source that file from the dashboard terminal before running a pipeline. Do not put tokens in pipeline YAML or scripts.
 
-## Scheduled GitLab issue workflow
-
-The bundled [`examples/dri-issues-check.yml`](examples/dri-issues-check.yml) is a template for an issue-driven scheduled job. It:
-
-1. Fetches the first open GitLab issue, optionally filtered by `ISSUE_LABEL`.
-2. Clones the target repository and asks Claude Code to implement the issue.
-3. Runs checks and `git diff --check`.
-4. Commits the changes, pushes an HTTPS branch, and creates a GitLab merge request with `glab`.
-
-Before enabling its schedule, create the persistent environment file from the dashboard's **Terminals** view. For example:
-
-```bash
-mkdir -p ~/.config/sandfab
-cat > ~/.config/sandfab/env <<'EOF'
-GITLAB_PROJECT=group/project
-GITLAB_REPO_URL=https://gitlab.apps.ge-healthcare.net/group/project.git
-GITLAB_TARGET_BRANCH=main
-ISSUE_LABEL=ai-ready
-EOF
-```
-
-Authenticate `glab`, copy the example into the pipeline definitions, review the AI command and repository settings, then enable the cron schedule in the web editor. The schedule is disabled by default; the template runs at 09:00 UTC on weekdays when enabled.
-
 ## Pipeline definition
 
 Definitions are YAML files with ordered stages and jobs:
@@ -100,20 +77,55 @@ jobs:
       - echo build
   - name: check
     stage: test
-    script:
-      - echo test
+    script: |
+      echo "checking:"
+      cat "$INPUT_FILE"
 ```
 
-Jobs in a stage run in parallel. Stages run in order. A failed stage skips later stages. The web editor displays the run timeout in minutes; YAML and API values are seconds.
+`script:` is a list of lines, or a single string / `|` block. Jobs in a stage run in parallel. Stages run in order. A failed stage skips later stages. The web editor displays the run timeout in minutes; YAML and API values are seconds.
 
 ### Stage handoffs
 
-Later stages receive a compact, structured JSON handoff at `$CONTEXT`. It
-contains prior job statuses, declared output names, references to detailed
-per-job context files, and bounded redacted previews. Use
-`$CONTEXT_DIR/<stage>/<job>.log` or declared `output:` files when more detail
-is needed. The redacted full aggregate is available as `$CONTEXT_RAW` for
-debugging and legacy commands; it is not the default AI prompt.
+Every job is a plain terminal job; input and output are automatic.
+
+- **Inputs:** by default a job receives the results of every job in the
+  previous stage. Pick others with `inputs: [stage/job, ...]` (always
+  `stage/job`, from earlier stages only), or `inputs: []` for none.
+- **Before a job starts**, its directory gets redacted copies of its inputs in
+  `inputs/<stage>/<job>.md` and an `AGENTS.md` brief listing them and asking
+  AI clients to write their final answer to `result.md`.
+- **Result:** every job ends with `result.md` — the one the job (or its AI
+  client) wrote, otherwise the job's cleaned terminal output. Full-screen
+  programs that wrote no `result.md` get a warning. Open a job in the
+  dashboard and choose **Show result** to see it.
+- **Variables:** `$RESULT` (path of `result.md`), `$INPUTS_DIR`, `$INPUT_FILE`
+  (all inputs combined, with `## Input: stage/job` headings), and
+  `$SANDFAB_JOB_DIR`.
+
+```yaml
+  - name: review
+    stage: verify
+    script: claude -p "Review this patch for bugs." < "$INPUT_FILE"
+  - name: chat
+    stage: verify
+    inputs: [implement/code]
+    script: copilot -i --add-dir ~/work/repos/app "Discuss the patch in your inputs."
+```
+
+Run AI clients in the job directory (the default): that is where they find
+`AGENTS.md` and may read `inputs/` and write `result.md`. To give them a
+repository, add it with `--add-dir <dir>` instead of `cd` (for Claude, put `--`
+before the prompt: `claude -p --add-dir <dir> -- "..."`). Shell steps can still
+`cd`. Redaction
+applies to the copies passed on and to the dashboard Result view; raw
+`console.log` and `result.md` files are not redacted. `--from-stage` reuses
+earlier results only if every earlier job succeeded; reused jobs are marked
+`reused`. See [`intents/handoff.md`](intents/handoff.md) and
+[`examples/demo-handoff.yml`](examples/demo-handoff.yml).
+
+Pipelines written for the previous handoff must be updated: the `output:` key
+is rejected, and `$CONTEXT`, `$CONTEXT_DIR`, `$CONTEXT_RAW` and `$PREV` are no
+longer set.
 
 ## Optional CLI
 

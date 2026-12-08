@@ -24,13 +24,11 @@ def _sample_pipeline(name: str = "api-service", script: list[str] | None = None)
                 "name": "compile",
                 "stage": "build",
                 "script": script or ["echo built > out.txt", "echo build-ok"],
-                "output": "out.txt",
             },
             {
                 "name": "unit",
                 "stage": "test",
-                "script": ["echo prev=$PREV", "echo test-ok"],
-                "output": None,
+                "script": ['cat "$INPUT_FILE"', "echo test-ok"],
             },
         ],
         "secrets": ["API_TOKEN"],
@@ -362,6 +360,76 @@ class WebApiTest(unittest.TestCase):
         self.assertEqual(compile_output.read_text().strip(), "compiled")
         self.assertEqual((config.WORK_ROOT / "prepare-runs").read_text().splitlines(), ["run"])
         self.assertEqual((config.WORK_ROOT / "compile-runs").read_text().splitlines(), ["run"])
+
+        # Reused jobs keep SUCCESS and carry a reused flag; rerun jobs do not.
+        listing = self.client.get("/api/pipelines?q=partial-resume").json()["pipelines"]
+        stages = {s["name"]: s["jobs"][0] for s in listing[0]["stages"]}
+        self.assertEqual(stages["prepare"]["status"], "SUCCESS")
+        self.assertTrue(stages["prepare"]["reused"])
+        self.assertTrue(stages["compile"]["reused"])
+        self.assertFalse(stages["verify"]["reused"])
+
+    def test_from_stage_refused_when_earlier_job_failed(self):
+        pipeline = {
+            "name": "failed-earlier",
+            "stages": ["build", "test", "deploy"],
+            "jobs": [
+                {"name": "compile", "stage": "build", "script": ["echo ok"]},
+                {"name": "unit", "stage": "test", "script": ["exit 1"]},
+                {"name": "ship", "stage": "deploy", "script": ["echo shipped"]},
+            ],
+        }
+        self.client.post("/api/pipelines", json=pipeline)
+        self.client.post("/api/pipelines/failed-earlier/run")
+        _poll_until(
+            lambda: self.client.get("/api/pipelines/failed-earlier").json()["status"] == "FAILED"
+        )
+        # The test stage folder exists, but its job failed: nothing to reuse.
+        self.assertTrue((config.PIPELINE_ROOT / "failed-earlier" / "test").is_dir())
+
+        refused = self.client.post(
+            "/api/pipelines/failed-earlier/run",
+            json={"from_stage": "deploy", "confirm": True},
+        )
+        self.assertEqual(refused.status_code, 409)
+        self.assertIn("test", refused.json()["detail"])
+
+    def test_inputs_round_trip_and_output_rejected(self):
+        pipeline = _sample_pipeline("with-inputs")
+        pipeline["jobs"][1]["inputs"] = ["build/compile"]
+        self.assertEqual(self.client.post("/api/pipelines", json=pipeline).status_code, 201)
+        jobs = self.client.get("/api/pipelines/with-inputs").json()["jobs"]
+        self.assertIsNone(jobs[0]["inputs"])
+        self.assertEqual(jobs[1]["inputs"], ["build/compile"])
+
+        legacy = _sample_pipeline("legacy-output")
+        legacy["jobs"][0]["output"] = "out.txt"
+        self.assertEqual(self.client.post("/api/pipelines", json=legacy).status_code, 422)
+
+    def test_result_endpoint_returns_redacted_result(self):
+        pipeline = _sample_pipeline(
+            "result-api", script=["echo key=$API_TOKEN", "echo plain-line"]
+        )
+        with patch.dict(os.environ, {"API_TOKEN": "supersecret42"}):
+            self.client.post("/api/pipelines", json=pipeline)
+            self.client.post("/api/pipelines/result-api/run")
+            _poll_until(
+                lambda: self.client.get("/api/pipelines/result-api").json()["status"]
+                == "SUCCESS"
+            )
+            res = self.client.get("/api/pipelines/result-api/stages/build/jobs/compile/result")
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertIn("plain-line", body["content"])
+        self.assertNotIn("supersecret42", body["content"])
+        self.assertEqual(body["warnings"], [])
+        # The raw file on disk is untouched.
+        raw = config.PIPELINE_ROOT / "result-api" / "build" / "compile" / "result.md"
+        self.assertIn("supersecret42", raw.read_text())
+
+        missing = self.client.get("/api/pipelines/result-api/stages/build/jobs/nope/result")
+        self.assertEqual(missing.status_code, 404)
 
     def test_logs_strip_ansi_escape_sequences(self):
         log_dir = config.CONTROL_ROOT / "ansi-pipe" / "implement" / "code"

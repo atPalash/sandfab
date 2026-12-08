@@ -1,0 +1,59 @@
+# Stage handoff tour: terminal commands, a bash script, Python, and AI clients.
+#
+# Every job is a plain terminal job. Handoff is automatic (intents/handoff.md):
+#   - inputs: the previous stage's results, in inputs/<stage>/<job>.md and
+#     combined in $INPUT_FILE; `inputs: [stage/job, ...]` picks others.
+#   - brief:  AGENTS.md lists the inputs and asks AI clients to write result.md.
+#   - result: result.md written by the job, else its cleaned terminal output.
+# Open a job and choose "Show result" to see what was passed on.
+#
+#   ./sandfab.sh add examples/demo-handoff.yml && ./sandfab.sh demo-handoff run
+#   ./sandfab.sh demo-handoff run --from-stage ai     # reuse collect + analyze
+name: demo-handoff
+stages: [collect, analyze, ai, report]
+jobs:
+  # Terminal commands: the output becomes the result.
+  - name: sysinfo
+    stage: collect
+    script:
+      - 'echo "kernel $(uname -sr)"'
+      - df -h /home/sandfab/work | tail -1
+
+  # Bash script writing its result explicitly.
+  - name: files
+    stage: collect
+    script: |
+      for f in /opt/sandfab/sandfab/*.py; do
+        echo "$(basename "$f") $(wc -l < "$f")"
+      done > "$RESULT"
+
+  # Python reading one chosen input by path.
+  - name: stats
+    stage: analyze
+    inputs: [collect/files]
+    script: |
+      python3 - <<'PY'
+      import os
+      path = os.path.join(os.environ["INPUTS_DIR"], "collect", "files.md")
+      rows = [line.split() for line in open(path) if line.strip()]
+      total = sum(int(n) for _, n in rows)
+      print(f"Total: {total} lines in {len(rows)} files")
+      for name, n in sorted(rows, key=lambda r: -int(r[1]))[:3]:
+          print(f"- {name}: {n}")
+      PY
+
+  # Non-interactive AI: inputs reach back two stages; the answer is the result.
+  - name: summary
+    stage: ai
+    inputs: [collect/sysinfo, analyze/stats]
+    script: claude -p "Summarize these results in 5 bullets." < "$INPUT_FILE"
+
+  # Interactive AI: the brief tells Copilot about its inputs and result.md.
+  - name: chat
+    stage: ai
+    script: copilot -i "Discuss the biggest maintenance risks in your inputs, then write a short conclusion to result.md."
+
+  # Default inputs: both results of the ai stage.
+  - name: report
+    stage: report
+    script: cat "$INPUT_FILE"

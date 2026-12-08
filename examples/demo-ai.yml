@@ -1,15 +1,12 @@
 # Interactive Copilot session, followed by Claude and Kiro reviews.
-# Authenticate inside the container; login state is stored in its HOME:
-#   ./sandfab.sh shell
-#   copilot      # GitHub login (needs a Copilot subscription)
-#   kiro-cli     # social login
-#   claude       # authenticate with your Claude account
-# After Copilot exits, the job exports the full chat to answer.md.
-# Re-run reviews without re-chatting:
+# Authenticate inside the container first (dashboard Terminals, or
+# ./sandfab.sh shell): `copilot`, `kiro-cli login`, `claude`.
+#
+# Handoff is automatic (intents/handoff.md): every job receives the previous
+# stage's results in inputs/ (combined in $INPUT_FILE) plus an AGENTS.md brief,
+# and leaves a result.md that the next stage receives.
+# Re-run the reviews without chatting again:
 #   ./sandfab.sh demo-ai run --from-stage review
-# Each stage receives a compact, structured handoff via $CONTEXT and detailed
-# per-job files via $CONTEXT_DIR/<stage>/<job>.log. $CONTEXT_RAW is the
-# redacted aggregate and should be used only when a full transcript is needed.
 name: demo-ai
 stages:
   - prepare
@@ -19,30 +16,23 @@ stages:
 jobs:
   - name: question
     stage: prepare
-    script:
-      - echo "What is solar eclipse?"
+    script: echo "What is solar eclipse?"
 
+  # Full-screen chat. The brief tells Copilot where the question is and to
+  # write its answer to result.md; if it does not, the cleaned terminal log is
+  # used and the job shows a warning.
   - name: copilot
     stage: ask
-    output: answer.md
-    script:
-      - COPILOT_ALLOW_ALL=true copilot -i "/caveman $PREV" || echo "Copilot exited; exporting the conversation."
-      - COPILOT_ALLOW_ALL=true copilot --continue -p "The interactive Q&A is complete. Do not add a new answer; reply only with 'Transcript exported.'" -s --no-color --share answer.md > /dev/null
-      - test -s answer.md || { echo "Copilot transcript export failed." >&2; exit 1; }
+    script: copilot -i "/caveman Answer the question in your inputs. When we are done, write the final answer to result.md."
 
   - name: claude-review
     stage: review
-    script:
-      - >-
-        claude -p "/caveman-review: $(cat "$CONTEXT")"
+    script: claude -p "/caveman-review the answer below." < "$INPUT_FILE"
 
   - name: kiro-review
     stage: review
-    script:
-      - >-
-        kiro-cli chat --no-interactive --trust-all-tools "/caveman-review: $(cat "$CONTEXT")"
+    script: kiro-cli chat --no-interactive --trust-all-tools "/caveman-review the answer in $INPUT_FILE"
 
   - name: report
     stage: report
-    script:
-      - cat "$CONTEXT" | tee report.txt
+    script: cat "$INPUT_FILE"

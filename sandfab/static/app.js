@@ -23,6 +23,8 @@
       logQuery: "",
       logContent: "",
       logHasRaw: false,
+      view: "terminal", // "terminal" | "result"
+      result: null, // { content, warnings, error, reused } | { missing: true }
       ws: null,
       xterm: null,
       fitAddon: null,
@@ -47,7 +49,7 @@
       timeoutMinutes: 60,
       scheduleCron: "0 9 * * *",
       scheduleEnabled: false,
-      stages: [], // [{ name, jobs: [{ name, scriptText, output }] }]
+      stages: [], // [{ name, jobs: [{ name, scriptText, inputsText }] }]
       selectedStageIdx: 0,
       selectedJobIdx: 0,
       openStageMenu: null,
@@ -421,6 +423,8 @@
     state.term.logQuery = "";
     state.term.logContent = "";
     state.term.logHasRaw = false;
+    state.term.view = "terminal";
+    state.term.result = null;
     if (!preserveFollow) state.term.followActive = false;
 
     const meta = findJobMeta(pipelineName, stageName, jobName);
@@ -628,6 +632,17 @@
     return true;
   }
 
+  async function showJobResult() {
+    const t = state.term;
+    teardownTermSocket();
+    t.view = "result";
+    const res = await api(
+      `/api/pipelines/${encodeURIComponent(t.pipeline)}/stages/${encodeURIComponent(t.stage)}/jobs/${encodeURIComponent(t.job)}/result`
+    );
+    t.result = res.ok && res.data ? res.data : { missing: true };
+    render();
+  }
+
   async function fetchJobLogs() {
     const { pipeline, stage, job, logQuery } = state.term;
     if (!pipeline || !stage || !job) return;
@@ -676,7 +691,7 @@
       stages: [
         {
           name: "build",
-          jobs: [{ name: "compile", scriptText: "echo \"hello from sandfab\"", output: "" }],
+          jobs: [{ name: "compile", scriptText: "echo \"hello from sandfab\"", inputsText: "" }],
         },
       ],
       selectedStageIdx: 0,
@@ -686,6 +701,19 @@
       dirty: false,
       error: "",
     };
+  }
+
+  // Job inputs: null = default (previous stage), [] = none, else stage/job list.
+  function inputsToText(inputs) {
+    if (!Array.isArray(inputs)) return "";
+    return inputs.length ? inputs.join(", ") : "none";
+  }
+
+  function textToInputs(text) {
+    const value = (text || "").trim();
+    if (!value) return null;
+    if (value.toLowerCase() === "none") return [];
+    return value.split(/[\s,]+/).filter(Boolean);
   }
 
   async function loadEditor(name) {
@@ -703,7 +731,7 @@
         .map((j) => ({
           name: j.name,
           scriptText: (j.script || []).join("\n"),
-          output: j.output || "",
+          inputsText: inputsToText(j.inputs),
         })),
     }));
     state.editor = {
@@ -734,10 +762,10 @@
     const nameInput = document.getElementById("ed-job-name");
     const stageSelect = document.getElementById("ed-job-stage");
     const scriptArea = document.getElementById("ed-job-script");
-    const outputInput = document.getElementById("ed-job-output");
+    const inputsInput = document.getElementById("ed-job-inputs");
     if (nameInput) job.name = nameInput.value.trim();
     if (scriptArea) job.scriptText = scriptArea.value;
-    if (outputInput) job.output = outputInput.value.trim();
+    if (inputsInput) job.inputsText = inputsInput.value.trim();
     if (stageSelect) {
       const targetIdx = Number(stageSelect.value);
       if (!Number.isNaN(targetIdx) && targetIdx !== ed.selectedStageIdx && ed.stages[targetIdx]) {
@@ -784,7 +812,7 @@
           name: jb.name.trim(),
           stage: st.name.trim(),
           script,
-          output: jb.output.trim() || null,
+          inputs: textToInputs(jb.inputsText),
         });
       }
     }
@@ -948,6 +976,9 @@
             <strong>&gt;_ Job terminal</strong>
             <span class="bf-badge ${jobStatus === "RUNNING" ? "st-running" : jobStatus === "FAILED" ? "st-failed" : jobStatus === "SUCCESS" ? "st-passed" : "st-paused"}" style="margin-left:8px;">${esc(jobStatus)}</span>
             <span class="bf-sm" style="margin-left:8px;">${esc(t.pipeline)} / ${esc(t.stage)} / ${esc(t.job)}</span>
+            ${meta?.job?.reused ? `<span class="bf-badge st-paused" style="margin-left:8px;" title="Result kept from the previous run">reused</span>` : ""}
+            ${(meta?.job?.warnings || []).map((w) => `<span class="bf-badge st-paused" style="margin-left:8px;">&#9888; ${esc(w)}</span>`).join("")}
+            ${meta?.job?.error ? `<span class="bf-badge st-failed" style="margin-left:8px;">${esc(meta.job.error)}</span>` : ""}
           </div>
           <div class="bf-actions bf-wrap">
             <button class="bf-pill ${t.followActive ? "bf-pill-green" : ""}" id="btn-follow">
@@ -963,14 +994,16 @@
             <select class="bf-select" id="term-job-select">${options.join("")}</select>
           </div>
           <div class="bf-actions bf-wrap">
-            ${t.mode === "log" ? `<input type="search" class="bf-search" style="max-width:180px;padding:3px 8px;" id="term-log-search" placeholder="Search logs..." value="${esc(t.logQuery)}" />` : ""}
+            <button class="bf-pill ${t.view === "result" ? "bf-pill-active" : ""}" id="btn-term-view" title="Switch between the terminal and the job's result.md">${t.view === "result" ? "Show terminal" : "Show result"}</button>
+            ${t.mode === "log" && t.view === "terminal" ? `<input type="search" class="bf-search" style="max-width:180px;padding:3px 8px;" id="term-log-search" placeholder="Search logs..." value="${esc(t.logQuery)}" />` : ""}
             <button class="bf-pill" id="btn-copy-term" title="Copy selected text, or all output if nothing is selected">Copy</button>
             <button class="bf-pill ${t.autoScroll ? "bf-pill-active" : ""}" id="btn-autoscroll">Auto-scroll: ${t.autoScroll ? "On" : "Off"}</button>
           </div>
         </div>
 
         <div id="term-body-slot">
-          ${t.mode === "live" || (t.logHasRaw && !t.logQuery.trim() && window.Terminal)
+          ${t.view === "result" ? renderJobResult(t.result)
+            : t.mode === "live" || (t.logHasRaw && !t.logQuery.trim() && window.Terminal)
             ? `<div class="bf-term-viewport" id="xterm-host"></div>`
             : `<pre class="bf-log-pre" id="log-pre">${esc(t.logContent)}</pre>`
           }
@@ -986,7 +1019,14 @@
     `;
   }
 
+  function renderJobResult(result) {
+    if (!result) return `<div class="bf-empty">Loading result...</div>`;
+    if (result.missing) return `<div class="bf-empty">No result.md yet. It is written when the job ends.</div>`;
+    return `<pre class="bf-log-pre" id="log-pre">${esc(result.content)}</pre>`;
+  }
+
   function renderTerminalBodyOnly() {
+    if (state.term.view === "result") return;
     const slot = document.getElementById("term-body-slot");
     if (!slot) return;
     const t = state.term;
@@ -1161,8 +1201,8 @@
                 <textarea class="ed-textarea" id="ed-job-script">${esc(curJob.scriptText)}</textarea>
               </div>
               <div>
-                <div class="ed-label">Output file <span class="bf-sm">(optional relative path passed downstream via $PREV / $CONTEXT)</span></div>
-                <input class="ed-input" id="ed-job-output" value="${esc(curJob.output)}" placeholder="artifact.txt" />
+                <div class="ed-label">Inputs <span class="bf-sm">(blank = previous stage's results; stage/job list, comma separated; "none" = no inputs)</span></div>
+                <input class="ed-input" id="ed-job-inputs" value="${esc(curJob.inputsText)}" placeholder="previous stage" />
               </div>
               <div class="ed-foot">
                 <button class="bf-btn bf-btn-danger" id="ed-delete-job" ${curStage.jobs.length <= 1 ? "disabled title='Stage must have at least 1 job'" : ""}>Delete job</button>
@@ -1656,6 +1696,15 @@
       return;
     }
     if (t.id === "btn-close-term") { closeTerminal(); render(); return; }
+    if (t.id === "btn-term-view") {
+      const term = state.term;
+      if (term.view === "result") {
+        await openJobTerminal(term.pipeline, term.stage, term.job, true);
+      } else {
+        await showJobResult();
+      }
+      return;
+    }
     if (t.id === "btn-follow") {
       state.term.followActive = !state.term.followActive;
       render();
@@ -1714,7 +1763,7 @@
       if (!name || !name.trim()) return;
       ed.stages.push({
         name: name.trim(),
-        jobs: [{ name: "job-1", scriptText: "echo \"running\"", output: "" }],
+        jobs: [{ name: "job-1", scriptText: "echo \"running\"", inputsText: "" }],
       });
       ed.selectedStageIdx = ed.stages.length - 1;
       ed.selectedJobIdx = 0;
@@ -1727,7 +1776,7 @@
       const sIdx = Number(t.dataset.addJob);
       const st = ed.stages[sIdx];
       if (!st || st.jobs.length >= 5) return;
-      st.jobs.push({ name: `job-${st.jobs.length + 1}`, scriptText: "echo \"running\"", output: "" });
+      st.jobs.push({ name: `job-${st.jobs.length + 1}`, scriptText: "echo \"running\"", inputsText: "" });
       ed.selectedStageIdx = sIdx;
       ed.selectedJobIdx = st.jobs.length - 1;
       ed.dirty = true;

@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sandfab import config, registry, runner
-from sandfab.context import StageContext
 from sandfab.models import JobDef, PipelineDef
 from sandfab.runner import (
     JobState,
@@ -26,6 +25,30 @@ from sandfab.runner import (
 from sandfab.states import JobStatus, PipelineStatus
 
 
+# Every job now writes its brief/inputs/result to disk, so even the unit tests
+# need a throwaway WORK_ROOT.
+_module_tmp: tempfile.TemporaryDirectory | None = None
+_module_prev_env: str | None = None
+
+
+def setUpModule():
+    global _module_tmp, _module_prev_env
+    _module_prev_env = os.environ.get("SANDFAB_WORK_ROOT")
+    _module_tmp = tempfile.TemporaryDirectory()
+    os.environ["SANDFAB_WORK_ROOT"] = _module_tmp.name
+    importlib.reload(config)
+
+
+def tearDownModule():
+    if _module_prev_env is None:
+        os.environ.pop("SANDFAB_WORK_ROOT", None)
+    else:
+        os.environ["SANDFAB_WORK_ROOT"] = _module_prev_env
+    importlib.reload(config)
+    _module_tmp.cleanup()
+
+
+
 # -- fakes -----------------------------------------------------------------
 
 
@@ -33,15 +56,12 @@ class FakePty:
     """A PtySession stand-in for the unit tests: wait() returns a code chosen
     by the job's data-dir name, and the signal/teardown calls are recorded."""
 
-    def __init__(
-        self, script, data_dir, control_dir, codes, prev_output="", extra_env=None
-    ):
+    def __init__(self, script, data_dir, control_dir, codes, extra_env=None):
         self.extra_env = extra_env or {}
         self.script = script
         self.data_dir = Path(data_dir)
         self.control_dir = Path(control_dir)
         self._codes = codes
-        self.prev_output = prev_output
         self.started = False
         self.stopped = False
         self.conted = False
@@ -69,8 +89,8 @@ class FakePty:
 
 
 def _fake_pty_factory(codes):
-    def factory(script, data_dir, control_dir, prev_output="", extra_env=None):
-        return FakePty(script, data_dir, control_dir, codes, prev_output, extra_env)
+    def factory(script, data_dir, control_dir, extra_env=None):
+        return FakePty(script, data_dir, control_dir, codes, extra_env)
 
     return factory
 
@@ -136,9 +156,7 @@ class ExecuteRunUnitTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ask.started.is_set())
         self.assertIsNone(ask.pty)
 
-        with patch.object(
-            runner.context, "build_stage_context", lambda *_: StageContext()
-        ), patch.object(runner, "PtySession", _fake_pty_factory({})):
+        with patch.object(runner, "PtySession", _fake_pty_factory({})):
             await execute_run(run, start_index=1)
 
         # The skipped stage was never spawned; the later stage ran and the run
@@ -326,73 +344,28 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await _wait_until(lambda: consumer.log_path.exists())
         self.assertIn(b"shared-data", consumer.log_path.read_bytes())
 
-    async def test_prev_stage_output_injected_as_env(self):
-        name = "chain"
+    async def test_result_handed_to_next_stage_as_input(self):
+        name = "handoff"
         definition = _definition(
             name,
-            ["prepare", "ask"],
-            [("q", "prepare", ["true"]), ("c", "ask", ["true"])],
+            ["ask", "review"],
+            [
+                ("q", "ask", ["echo hello-from-q"]),
+                ("r", "review", ['cat "$INPUT_FILE"', 'cat inputs/ask/q.md']),
+            ],
         )
         run = build_run(definition)
         self._runs.append(run)
-        # Simulate the prepare job having produced output.
-        j0 = run.stages[0].jobs[0]
-        j0.log_path.parent.mkdir(parents=True, exist_ok=True)
-        j0.log_path.write_bytes(b"the question\r\n")
+        await asyncio.wait_for(execute_run(run), timeout=20)
 
-        with patch.object(runner, "PtySession", _fake_pty_factory({})):
-            await start_stage(run, run.stages[1])
-        self.assertEqual(run.stages[1].jobs[0].pty.prev_output, "the question")
-
-    async def test_context_cumulative_cleaned_redacted_with_output(self):
-        definition = _definition(
-            "ctx",
-            ["prepare", "ask", "review"],
-            [
-                ("q", "prepare", ["true"]),
-                ("c", "ask", ["true"]),
-                ("r", "review", ["true"]),
-            ],
-        )
-        definition.jobs[1].output = "answer.md"
-        definition.secrets = ["MY_SECRET"]
-        run = build_run(definition)
-        q, c, _ = (s.jobs[0] for s in run.stages)
-        q.log_path.parent.mkdir(parents=True, exist_ok=True)
-        q.log_path.write_bytes(b"\x1b[1;32mwhat?\x1b[0m\r\nspin\rdone token=abc123 hunter22\r\n")
-        c.log_path.parent.mkdir(parents=True, exist_ok=True)
-        c.log_path.write_bytes(b"TUI garbage\r\n")
-        c.work_dir.mkdir(parents=True, exist_ok=True)
-        (c.work_dir / "answer.md").write_text("the answer\n")
-
-        with patch.dict(os.environ, {"MY_SECRET": "hunter22"}), patch.object(
-            runner, "PtySession", _fake_pty_factory({})
-        ):
-            await start_stage(run, run.stages[2])
-
-        pty = run.stages[2].jobs[0].pty
-        self.assertEqual(pty.extra_env["MY_SECRET"], "hunter22")
-        handoff = json.loads(Path(pty.extra_env["CONTEXT"]).read_text())
-        self.assertEqual(handoff["version"], 1)
-        self.assertEqual(handoff["stage"], "review")
+        q, r = run.stages[0].jobs[0], run.stages[1].jobs[0]
+        self.assertEqual(run.status, PipelineStatus.SUCCESS)
         self.assertEqual(
-            handoff["prior_stages"][0]["jobs"][0]["status"], "PENDING"
+            (q.work_dir / "result.md").read_text().strip(), "hello-from-q"
         )
-        self.assertEqual(
-            handoff["prior_stages"][0]["jobs"][0]["preview"],
-            "what?\ndone token=*** ***",
-        )
-        self.assertEqual(handoff["prior_stages"][1]["jobs"][0]["output"], "answer.md")
-        raw = Path(pty.extra_env["CONTEXT_RAW"]).read_text()
-        self.assertEqual(
-            raw,
-            "[prepare/q]\nwhat?\ndone token=*** ***\n\n[ask/c]\nthe answer\n",
-        )
-        self.assertEqual(pty.prev_output, "the answer")
-        per_job = Path(pty.extra_env["CONTEXT_DIR"]) / "prepare" / "q.log"
-        self.assertIn("what?", per_job.read_text())
-        # Raw log is untouched.
-        self.assertIn(b"hunter22", q.log_path.read_bytes())
+        review_result = (r.work_dir / "result.md").read_text()
+        self.assertIn("## Input: ask/q", review_result)
+        self.assertEqual(review_result.count("hello-from-q"), 2)
 
     async def test_timeout_freeze_then_resume(self):
         name = "freeze"

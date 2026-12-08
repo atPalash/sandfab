@@ -115,7 +115,7 @@ def _save_definition_atomic(definition: PipelineDef) -> Path:
                 "name": job.name,
                 "stage": job.stage,
                 "script": list(job.script),
-                **({"output": job.output} if job.output is not None else {}),
+                **({"inputs": list(job.inputs)} if job.inputs is not None else {}),
             }
             for job in definition.jobs
         ],
@@ -171,7 +171,11 @@ def _persist_run_status(run: runner.RunState) -> None:
                     "name": stage.name,
                     "status": stage.status.value,
                     "jobs": [
-                        {"name": job.name, "status": job.status.value}
+                        {
+                            "name": job.name,
+                            "status": job.status.value,
+                            "reused": job.reused,
+                        }
                         for job in stage.jobs
                     ],
                 }
@@ -304,6 +308,10 @@ def _serialize_pipeline_summary(defn: PipelineDef) -> dict:
                         "exit_code": job.exit_code,
                         "work_dir": str(job.work_dir),
                         "has_log": job.log_path.is_file(),
+                        "has_result": context.result_path(job).is_file(),
+                        "reused": job.reused,
+                        "warnings": list(job.warnings),
+                        "error": job.error,
                     }
                 )
             stages_out.append(
@@ -321,6 +329,9 @@ def _serialize_pipeline_summary(defn: PipelineDef) -> dict:
             p_stage = persisted_stages.get(stage_name)
             p_jobs = {
                 j["name"]: j["status"] for j in (p_stage.get("jobs") or [])
+            } if p_stage else {}
+            p_reused = {
+                j["name"]: bool(j.get("reused")) for j in (p_stage.get("jobs") or [])
             } if p_stage else {}
             stage_status = (
                 p_stage.get("status", JobStatus.PENDING.value)
@@ -347,6 +358,10 @@ def _serialize_pipeline_summary(defn: PipelineDef) -> dict:
                         "exit_code": None,
                         "work_dir": str(work_dir),
                         "has_log": log_path.is_file(),
+                        "has_result": (work_dir / context.RESULT_NAME).is_file(),
+                        "reused": p_reused.get(job.name, False),
+                        "warnings": [],
+                        "error": None,
                     }
                 )
             stages_out.append(
@@ -521,7 +536,7 @@ def create_app() -> FastAPI:
                     "name": j.name,
                     "stage": j.stage,
                     "script": list(j.script),
-                    "output": j.output,
+                    "inputs": None if j.inputs is None else list(j.inputs),
                 }
                 for j in defn.jobs
             ],
@@ -606,7 +621,7 @@ def create_app() -> FastAPI:
                     name=j.name,
                     stage=j.stage,
                     script=list(j.script),
-                    output=j.output,
+                    inputs=None if j.inputs is None else list(j.inputs),
                 )
                 for j in source.jobs
             ],
@@ -656,16 +671,16 @@ def create_app() -> FastAPI:
                     detail=f"stage '{from_stage}' is not in pipeline '{name}'",
                 )
             start_index = defn.stages.index(from_stage)
-            missing = [
-                stage for stage in defn.stages[:start_index]
-                if not (config.PIPELINE_ROOT / name / stage).is_dir()
-            ]
-            if missing:
+            unusable = runner.unusable_prior_stages(
+                name, defn.stages[:start_index], registry.runs.get(name)
+            )
+            if unusable:
                 raise HTTPException(
                     status_code=409,
                     detail=(
                         f"cannot resume at '{from_stage}': earlier stage(s) "
-                        f"{', '.join(missing)} have no prior output"
+                        f"{', '.join(unusable)} did not succeed or have no "
+                        "prior output"
                     ),
                 )
 
@@ -735,6 +750,47 @@ def create_app() -> FastAPI:
         except runner.CancelError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return _serialize_pipeline_summary(defn)
+
+    # -- Job result.md (redacted) ------------------------------------------
+
+    @app.get("/api/pipelines/{name}/stages/{stage}/jobs/{job}/result")
+    async def get_job_result(name: str, stage: str, job: str):
+        if not (is_safe_name(name) and is_safe_name(stage) and is_safe_name(job)):
+            raise HTTPException(status_code=422, detail="invalid pipeline/stage/job name")
+        path = config.PIPELINE_ROOT / name / stage / job / context.RESULT_NAME
+        try:
+            safe_path = config.assert_contained(path, path)
+        except config.PathSafetyError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        defn = registry.definitions.get(name)
+        if defn is None:
+            try:
+                defn = _load_definition(name)
+            except HTTPException:
+                defn = None
+        secrets = list(defn.secrets) if defn is not None else []
+        content = context.read_result(safe_path, secrets)
+        if content is None:
+            raise HTTPException(status_code=404, detail="result not found")
+
+        warnings: list[str] = []
+        error = None
+        reused = False
+        run = registry.runs.get(name)
+        if run is not None:
+            for st in run.stages:
+                for js in st.jobs:
+                    if st.name == stage and js.name == job:
+                        warnings, error, reused = list(js.warnings), js.error, js.reused
+        return {
+            "pipeline": name,
+            "stage": stage,
+            "job": job,
+            "content": content,
+            "warnings": warnings,
+            "error": error,
+            "reused": reused,
+        }
 
     # -- #10: Fetch historical console.log ---------------------------------
 

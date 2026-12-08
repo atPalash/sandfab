@@ -9,6 +9,7 @@ wait-detection poll. Nothing about the web layer lives here.
 """
 
 import asyncio
+import json
 import os
 import shutil
 import time
@@ -67,12 +68,18 @@ class JobState:
     script: list[str]
     work_dir: Path
     log_path: Path
-    output: str | None = None
+    # None = default inputs (previous stage); see context.job_inputs.
+    inputs: list[str] | None = None
     status: JobStatus = JobStatus.PENDING
     pty: PtySession | None = None
     exit_code: int | None = None
     started_at: float | None = None
     finished_at: float | None = None
+    # --from-stage: result kept from the previous run, not executed now.
+    reused: bool = False
+    warnings: list[str] = field(default_factory=list)
+    # Why the job failed outside its own exit code (e.g. result.md error).
+    error: str | None = None
     # Set when the job's PtySession is created OR when the job reaches a
     # terminal state without starting (skip / run-clear), so a WebSocket
     # waiter blocked on a still-PENDING job is always released.
@@ -115,7 +122,6 @@ class RunState:
     task: asyncio.Task | None = None
     timer: asyncio.Task | None = None
     secrets: list[str] = field(default_factory=list)
-    context_cache: dict = field(default_factory=dict)
 
 
 def build_run(definition: PipelineDef) -> RunState:
@@ -127,7 +133,7 @@ def build_run(definition: PipelineDef) -> RunState:
                 name=job.name,
                 stage=stage_name,
                 script=list(job.script),
-                output=job.output,
+                inputs=None if job.inputs is None else list(job.inputs),
                 work_dir=config.PIPELINE_ROOT
                 / definition.name
                 / stage_name
@@ -161,17 +167,9 @@ async def start_stage(run: RunState, stage: StageState) -> None:
     caught before they started, without respawning the revived ones. Does not
     await any job's completion.
     """
-    stage_index = next(i for i, s in enumerate(run.stages) if s is stage)
-    ctx = context.build_stage_context(run, stage_index)
-    extra_env = {
-        "CONTEXT": str(ctx.context_file or ""),
-        "CONTEXT_RAW": str(ctx.raw_context_file or ""),
-        "CONTEXT_DIR": str(ctx.context_dir or ""),
+    secrets_env = {
+        secret: os.environ[secret] for secret in run.secrets if secret in os.environ
     }
-    for secret in run.secrets:
-        value = os.environ.get(secret)
-        if value is not None:
-            extra_env[secret] = value
     for job in stage.jobs:
         if job.pty is not None:
             continue
@@ -184,9 +182,10 @@ async def start_stage(run: RunState, stage: StageState) -> None:
         )
         config.assert_contained(job.work_dir, expected_data)
         config.assert_contained(job.log_path.parent, expected_control)
-        session = PtySession(
-            job.script, job.work_dir, job.log_path.parent, ctx.prev, extra_env
-        )
+        job.warnings = []
+        job.error = None
+        env = {**secrets_env, **context.prepare_job(run, job)}
+        session = PtySession(job.script, job.work_dir, job.log_path.parent, env)
         await session.start()
         job.pty = session
         job.started_at = time.time()
@@ -195,12 +194,33 @@ async def start_stage(run: RunState, stage: StageState) -> None:
 
 
 async def run_job(job: JobState) -> None:
-    """Await the job's process exit and record its terminal status."""
-    rc = await job.pty.wait()
+    """Await the job's process exit, finalize its result.md, record status.
+
+    Finalization runs even when the wait is interrupted (cancel), so every
+    job that started ends with a result.md.
+    """
+    try:
+        rc = await job.pty.wait()
+    finally:
+        drain = getattr(job.pty, "drain", None)
+        if drain is not None:
+            drain()
+        _finalize_result(job)
     job.exit_code = rc
     job.finished_at = time.time()
-    job.status = JobStatus.SUCCESS if rc == 0 else JobStatus.FAILED
+    job.status = (
+        JobStatus.SUCCESS if rc == 0 and job.error is None else JobStatus.FAILED
+    )
     notify_state_change()
+
+
+def _finalize_result(job: JobState) -> None:
+    try:
+        context.finalize_result(job)
+    except Exception as exc:  # never leave a silently empty "successful" result
+        job.error = str(exc)
+        if job.status in (JobStatus.SUCCESS, JobStatus.RUNNING, JobStatus.WAIT):
+            job.status = JobStatus.FAILED
 
 
 async def await_stage(stage: StageState) -> None:
@@ -299,6 +319,42 @@ async def _run_timer(run: RunState) -> None:
     _fire_timeout(run)
 
 
+def unusable_prior_stages(
+    name: str, stages: list[str], run: "RunState | None" = None
+) -> list[str]:
+    """Earlier stages a --from-stage run cannot reuse.
+
+    A stage is reusable only if its output tree exists and every one of its
+    jobs succeeded in the previous run (the live run if given, else the
+    persisted run status).
+    """
+    if run is not None:
+        statuses = {
+            stage.name: [job.status.value for job in stage.jobs] for stage in run.stages
+        }
+    else:
+        try:
+            data = json.loads(
+                (config.RUNS_ROOT / f"{name}.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            data = {}
+        statuses = {
+            stage.get("name"): [job.get("status") for job in stage.get("jobs") or []]
+            for stage in data.get("stages") or []
+        }
+    unusable = []
+    for stage in stages:
+        jobs = statuses.get(stage) or []
+        if not (
+            (config.PIPELINE_ROOT / name / stage).is_dir()
+            and jobs
+            and all(status == JobStatus.SUCCESS.value for status in jobs)
+        ):
+            unusable.append(stage)
+    return unusable
+
+
 def mark_prior_stages_complete(run: RunState, start_index: int) -> None:
     """Mark every stage before start_index as reused from a prior run.
 
@@ -310,6 +366,7 @@ def mark_prior_stages_complete(run: RunState, start_index: int) -> None:
     for stage in run.stages[:start_index]:
         for job in stage.jobs:
             job.status = JobStatus.SUCCESS
+            job.reused = True
             job.started.set()
 
 

@@ -16,6 +16,13 @@ class JobEnvironmentTest(unittest.TestCase):
 
         self.assertEqual(env["HOME"], "/home/sandfab")
 
+    def test_legacy_handoff_variables_removed(self):
+        env = _job_env("/tmp/job", {"RESULT": "/tmp/job/result.md"})
+
+        self.assertEqual(env["RESULT"], "/tmp/job/result.md")
+        for legacy in ("PREV", "CONTEXT", "CONTEXT_RAW", "CONTEXT_DIR"):
+            self.assertNotIn(legacy, env)
+
 
 class StateParserTest(unittest.TestCase):
     def test_plain_comm(self):

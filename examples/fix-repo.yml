@@ -4,13 +4,13 @@
 # Setup (once, from ./sandfab.sh shell; keep the repo on the persistent volume).
 # The image already makes git use glab's login over HTTPS, so only authenticate:
 #   glab auth login --hostname <host> --git-protocol https --token <token>   # api scope
-#   git clone https://<host>/group/repo.git ~/work/repos/myrepo
-# glab stores its token in ~/.config/glab-cli, which is not on the persistent
-# volume, so repeat after a container rebuild. Raw console.log is not redacted:
-# never echo the token.
-# Each stage receives a compact handoff via $CONTEXT, detailed files via
-# $CONTEXT_DIR, and the previous stage's bounded text via $PREV. Use
-# $CONTEXT_RAW only for deliberate full-transcript debugging.
+#   git clone https://<host>/group/repo.git ~/work/dev/sandfab
+# Raw console.log is not redacted: never echo the token.
+#
+# Handoff is automatic (intents/handoff.md): each job gets the previous stage's
+# result.md files as inputs and leaves its own result.md. AI clients run in the
+# job directory (where their brief and inputs are) and get the repo with
+# --add-dir; shell steps cd into the repo.
 #   ./sandfab.sh fix-repo run --from-stage verify
 name: fix-repo
 stages:
@@ -27,20 +27,18 @@ jobs:
 
   - name: code
     stage: implement
-    output: changes.patch   # the clean diff, not the TUI log, becomes context
     script:
-      - job_dir=$PWD
-      - cd /home/sandfab/work/dev/sandfab
-      - git checkout -B feat/auto
+      - git -C /home/sandfab/work/dev/sandfab checkout -B feat/auto
       - >-
-        COPILOT_ALLOW_ALL=true copilot -i "Implement the feature. $(cat "$CONTEXT")"
-      - git diff > "$job_dir/changes.patch"
+        COPILOT_ALLOW_ALL=true copilot -i --add-dir /home/sandfab/work/dev/sandfab
+        "Implement the issues listed in your inputs in the repository at
+        /home/sandfab/work/dev/sandfab."
+      # The clean diff, not the chat, is this job's result.
+      - git -C /home/sandfab/work/dev/sandfab diff > "$RESULT"
 
   - name: review
     stage: verify
-    script:
-      - >-
-        claude -p "Review this patch for bugs. $(cat "$CONTEXT_DIR/implement/code.log")"
+    script: claude -p "Review this patch for bugs." < "$INPUT_FILE"
 
   - name: open-mr
     stage: mr
@@ -56,4 +54,4 @@ jobs:
         glab mr view feat/auto >/dev/null 2>&1 ||
         glab mr create --source-branch feat/auto --target-branch main
         --title "fix: resolve open issues"
-        --description "$(cat "$CONTEXT_DIR/verify/review.log")" --yes
+        --description "$(cat "$INPUTS_DIR/verify/review.md")" --yes

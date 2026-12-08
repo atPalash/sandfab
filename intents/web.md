@@ -37,7 +37,7 @@ deferral in `terminal.md` while keeping all CLI workflows intact.
   and Delete (blocked with `409` while active).
 - **Pipeline editor (`/pipelines/new`, `/pipelines/{name}/edit`):**
   create or edit pipeline definitions (`stages`, 1–5 `jobs` per stage, `script`,
-  optional `output:`) with atomic YAML writes under `DEFINITIONS_ROOT`.
+  optional `inputs:`) with atomic YAML writes under `DEFINITIONS_ROOT`.
   - Pipeline names are editable on the Edit page when idle; `PUT /api/pipelines/{name}`
     renames the definition and cleans up prior run/status state, returning `409`
     if the pipeline is active or the target name already exists.

@@ -1,23 +1,27 @@
-"""Stage-to-stage context: compact handoffs plus cleaned, redacted audit logs.
+"""Stage handoff: per-job inputs, the agent brief, and the job's result.md.
 
-For a stage N, `build_stage_context` snapshots all earlier jobs' output into the
-control tree (`$CONTEXT` handoff, `$CONTEXT_RAW` aggregate, and
-`$CONTEXT_DIR/<stage>/<job>.log`) and builds the tail-capped `$PREV` string for
-the immediately preceding stage. The raw `console.log` is never modified; only
-the passed copies are cleaned/redacted.
+See intents/handoff.md. Before a job starts, `prepare_job` writes redacted
+copies of its inputs (default: the previous stage's results) plus an AGENTS.md
+brief into its work dir. After it ends, `finalize_result` guarantees a
+result.md: the one the job/agent wrote, else the cleaned terminal log. The raw
+`console.log` and upstream result.md files are never modified.
 """
 
-import json
 import os
 import re
-from dataclasses import dataclass
+import shutil
+from collections import Counter
 from pathlib import Path
 
-from sandfab import config
+RESULT_NAME = "result.md"
+BRIEF_NAME = "AGENTS.md"
+INPUTS_DIR_NAME = "inputs"
+INPUT_FILE_NAME = "input.md"
+WARN_NO_RESULT = "no result.md; used terminal log"
+WARN_EMPTY = "empty result"
 
-PREV_MAX_BYTES = 64 * 1024
-PREV_JOB_MAX_BYTES = 32 * 1024
-HANDOFF_PREVIEW_MAX_BYTES = 512
+# Entering the alternate screen buffer marks a full-screen (TUI) program.
+_ALT_SCREEN_RE = re.compile(rb"\x1b\[\?(?:1049|1047|47)h")
 
 _ANSI_RE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC
@@ -40,14 +44,6 @@ _SECRET_PATTERNS = [
 ]
 
 
-@dataclass
-class StageContext:
-    context_file: Path | None = None
-    raw_context_file: Path | None = None
-    context_dir: Path | None = None
-    prev: str = ""
-
-
 def clean_terminal(text: str) -> str:
     """Strip escapes, resolve carriage-return redraws, drop control chars."""
     text = _ANSI_RE.sub("", text).replace("\r\n", "\n")
@@ -56,11 +52,19 @@ def clean_terminal(text: str) -> str:
 
 
 def remove_echo(text: str, typed: str) -> str:
-    """Drop lines that are exactly something the user typed into the PTY."""
-    typed_lines = {t.strip() for t in re.split(r"[\r\n]+", typed) if t.strip()}
-    if not typed_lines:
+    """Drop the terminal's echo of typed input: each typed line removes at most
+    one matching output line, so program output that repeats it survives."""
+    remaining = Counter(t.strip() for t in re.split(r"[\r\n]+", typed) if t.strip())
+    if not remaining:
         return text
-    return "\n".join(ln for ln in text.split("\n") if ln.strip() not in typed_lines)
+    kept = []
+    for line in text.split("\n"):
+        key = line.strip()
+        if key and remaining[key] > 0:
+            remaining[key] -= 1
+            continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def secret_values(names) -> list[str]:
@@ -93,79 +97,124 @@ def _read(path: Path) -> str | None:
         return None
 
 
-def job_context(job, values) -> str:
-    """One job's cleaned + redacted contribution: `output:` file, else its log."""
-    if job.output:
-        out = _read(job.work_dir / job.output)
-        if out and out.strip():
-            return redact(out.replace("\r\n", "\n").strip(), values)
-    raw = _read(job.log_path) or ""
-    text = clean_terminal(raw)
-    typed = _read(job.log_path.parent / "input.log") or ""
-    return redact(remove_echo(text, typed), values).strip()
 
 
-def _tail(text: str, limit: int) -> str:
-    return text[-limit:] if len(text) > limit else text
+class ResultError(Exception):
+    """A job's result.md could not be produced."""
 
 
-def build_stage_context(run, stage_index: int) -> StageContext:
-    """Snapshot context for stage_index; idempotent per run (cached)."""
-    cached = run.context_cache.get(stage_index)
-    if cached is not None:
-        return cached
-    if stage_index <= 0:
-        ctx = StageContext()
-        run.context_cache[stage_index] = ctx
-        return ctx
+def job_key(job) -> str:
+    return f"{job.stage}/{job.name}"
+
+
+def result_path(job) -> Path:
+    return job.work_dir / RESULT_NAME
+
+
+def input_file_path(job) -> Path:
+    return job.log_path.parent / INPUT_FILE_NAME
+
+
+def job_inputs(run, job) -> list:
+    """The jobs whose results feed `job`, in input order."""
+    if job.inputs is not None:
+        by_key = {job_key(j): j for stage in run.stages for j in stage.jobs}
+        return [by_key[key] for key in job.inputs]
+    index = next(i for i, stage in enumerate(run.stages) if stage.name == job.stage)
+    return list(run.stages[index - 1].jobs) if index > 0 else []
+
+
+def _remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def prepare_job(run, job) -> dict[str, str]:
+    """Write the job's inputs and brief; return its handoff environment.
+
+    Previous result.md, inputs/, AGENTS.md and the combined input file are
+    deleted first, so nothing from an earlier execution is mistaken for
+    current output. Other files in the work dir are left alone.
+    """
+    work_dir = job.work_dir
+    control_dir = job.log_path.parent
+    work_dir.mkdir(parents=True, exist_ok=True)
+    control_dir.mkdir(parents=True, exist_ok=True)
+    inputs_dir = work_dir / INPUTS_DIR_NAME
+    input_file = input_file_path(job)
+    for stale in (result_path(job), work_dir / BRIEF_NAME, inputs_dir, input_file):
+        _remove(stale)
+    inputs_dir.mkdir()
 
     values = secret_values(run.secrets)
-    stage = run.stages[stage_index]
-    base = config.CONTROL_ROOT / run.pipeline_name / stage.name / "context"
     sections: list[str] = []
-    prev_sections: list[str] = []
-    for i in range(stage_index):
-        for job in run.stages[i].jobs:
-            text = job_context(job, values)
-            job_file = base / job.stage / f"{job.name}.log"
-            job_file.parent.mkdir(parents=True, exist_ok=True)
-            job_file.write_text(text + "\n" if text else "", encoding="utf-8")
-            sections.append(f"[{job.stage}/{job.name}]\n{text}")
-            if i == stage_index - 1 and text:
-                prev_sections.append(_tail(text, PREV_JOB_MAX_BYTES))
+    listed: list[str] = []
+    for source in job_inputs(run, job):
+        key = job_key(source)
+        raw = _read(result_path(source))
+        text = redact(raw, values) if raw is not None else ""
+        dest = inputs_dir / source.stage / f"{source.name}.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+        sections.append(f"## Input: {key}\n\n{text.rstrip()}\n")
+        note = "" if raw is not None else f" (result of {key} was not available)"
+        listed.append(f"- {key}: {dest}{note}")
+    input_file.write_text("\n".join(sections), encoding="utf-8")
 
-    all_file = base / "all.log"
-    all_file.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
-    handoff = {
-        "version": 1,
-        "stage": stage.name,
-        "prior_stages": [
-            {
-                "stage": run.stages[i].name,
-                "jobs": [
-                    {
-                        "name": job.name,
-                        "status": job.status.value,
-                        "output": job.output,
-                        "context_file": f"{job.stage}/{job.name}.log",
-                        "preview": _tail(job_context(job, values), HANDOFF_PREVIEW_MAX_BYTES),
-                    }
-                    for job in run.stages[i].jobs
-                ],
-            }
-            for i in range(stage_index)
-        ],
-        "raw_context_file": "all.log",
+    result = result_path(job)
+    if listed:
+        inputs_text = "Results of earlier jobs (read these first):\n" + "\n".join(listed)
+    else:
+        inputs_text = "This job has no inputs."
+    (work_dir / BRIEF_NAME).write_text(
+        f"# Sandfab job: {job_key(job)}\n\n"
+        "You are running as one job of a Sandfab pipeline.\n\n"
+        f"## Inputs\n\n{inputs_text}\n\n"
+        "## Result\n\n"
+        f"When done, write your final answer to {result}.\n"
+        "Only that file is passed to the next stage.\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "RESULT": str(result),
+        "INPUTS_DIR": str(inputs_dir),
+        "INPUT_FILE": str(input_file),
+        "SANDFAB_JOB_DIR": str(work_dir),
     }
-    handoff_file = base / "handoff.json"
-    handoff_file.write_text(
-        json.dumps(handoff, indent=2, ensure_ascii=True) + "\n", encoding="utf-8"
-    )
-    ctx = StageContext(
-        context_file=handoff_file,
-        raw_context_file=all_file,
-        context_dir=base,
-        prev=_tail("\n".join(prev_sections).strip(), PREV_MAX_BYTES),
-    )
-    run.context_cache[stage_index] = ctx
-    return ctx
+
+
+def finalize_result(job) -> None:
+    """Guarantee result.md: keep the job-written one, else the cleaned log.
+
+    Sets `job.warnings`. Raises ResultError when no result can be produced.
+    """
+    job.warnings = []
+    result = result_path(job)
+    if result.is_dir():
+        raise ResultError(f"result path {result} is a directory")
+    try:
+        raw = job.log_path.read_bytes() if job.log_path.exists() else b""
+        if result.exists():
+            text = result.read_bytes().decode("utf-8", "replace")
+        else:
+            typed = _read(job.log_path.parent / "input.log") or ""
+            text = remove_echo(clean_terminal(raw.decode("utf-8", "replace")), typed)
+            text = text.strip()
+            text = text + "\n" if text else ""
+            result.parent.mkdir(parents=True, exist_ok=True)
+            result.write_text(text, encoding="utf-8")
+            if _ALT_SCREEN_RE.search(raw):
+                job.warnings.append(WARN_NO_RESULT)
+    except OSError as exc:
+        raise ResultError(f"cannot produce result for {job_key(job)}: {exc}") from exc
+    if not text.strip():
+        job.warnings.append(WARN_EMPTY)
+
+
+def read_result(path: Path, secret_names) -> str | None:
+    """A result's text with secrets masked, or None if it does not exist."""
+    text = _read(path) if path.is_file() else None
+    return None if text is None else redact(text, secret_values(secret_names))

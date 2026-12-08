@@ -6,11 +6,10 @@ cross-field validation rule on `pipeline.yml` input. Any failure raises
 """
 
 import re
-from pathlib import PurePosixPath
 
 import yaml
 from croniter import croniter
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, field_validator
 
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -43,10 +42,20 @@ class DuplicateKeySafeLoader(yaml.SafeLoader):
 
 
 class JobDef(BaseModel):
+    # Unknown keys (including the removed `output:`) are rejected, not ignored.
+    model_config = ConfigDict(extra="forbid")
+
     name: str
     stage: str
     script: list[str]
-    output: str | None = None
+    # None = default (previous stage's results); [] = no inputs.
+    inputs: list[str] | None = None
+
+    @field_validator("script", mode="before")
+    @classmethod
+    def _script_string_to_list(cls, value):
+        # `script: |` block or one-liner becomes a single element.
+        return [value] if isinstance(value, str) else value
 
 
 class ScheduleDef(BaseModel):
@@ -148,26 +157,45 @@ def _validate(definition: PipelineDef) -> None:
 
         if not isinstance(job.script, list) or len(job.script) < 1:
             raise PipelineDefError(
-                f"job '{job.name}' script must be a non-empty list"
+                f"job '{job.name}' script must not be empty"
             )
         for line in job.script:
             if not isinstance(line, str) or line == "":
                 raise PipelineDefError(
                     f"job '{job.name}' script lines must be non-empty strings"
                 )
-
-        if job.output is not None:
-            out = PurePosixPath(job.output)
-            if job.output == "" or out.is_absolute() or ".." in out.parts:
-                raise PipelineDefError(
-                    f"job '{job.name}' output must be a relative path "
-                    "inside the job directory"
-                )
+        if not any(line.strip() for line in job.script):
+            raise PipelineDefError(f"job '{job.name}' script is blank")
 
         stage_counts[job.stage] += 1
+
+    stage_order = {stage: i for i, stage in enumerate(definition.stages)}
+    for job in definition.jobs:
+        _validate_inputs(job, stage_order, seen_pairs)
 
     for stage, count in stage_counts.items():
         if not (1 <= count <= 5):
             raise PipelineDefError(
                 f"stage '{stage}' has {count} jobs; must have between 1 and 5"
             )
+
+
+def _validate_inputs(job: JobDef, stage_order: dict[str, int], jobs: set) -> None:
+    if job.inputs is None:
+        return
+    seen: set[str] = set()
+    for ref in job.inputs:
+        where = f"job '{job.stage}/{job.name}' input '{ref}'"
+        parts = ref.split("/") if isinstance(ref, str) else []
+        if len(parts) != 2:
+            raise PipelineDefError(f"{where} must be written as stage/job")
+        stage, name = parts
+        if stage not in stage_order:
+            raise PipelineDefError(f"{where} references unknown stage '{stage}'")
+        if stage_order[stage] >= stage_order[job.stage]:
+            raise PipelineDefError(f"{where} must come from an earlier stage")
+        if (stage, name) not in jobs:
+            raise PipelineDefError(f"{where} references unknown job")
+        if ref in seen:
+            raise PipelineDefError(f"{where} is listed twice")
+        seen.add(ref)

@@ -135,7 +135,11 @@ def _write_status(name: str, status: str, session: str | None = None,
                 "name": stage.name,
                 "status": stage.status.value,
                 "jobs": [
-                    {"name": job.name, "status": job.status.value}
+                    {
+                        "name": job.name,
+                        "status": job.status.value,
+                        "reused": job.reused,
+                    }
                     for job in stage.jobs
                 ],
             }
@@ -303,13 +307,12 @@ def cmd_run(target: str, assume_yes: bool, from_stage: str | None = None,
         start_index = definition.stages.index(from_stage)
 
     if start_index > 0:
-        # Earlier stages must have run before, or there is nothing to read.
-        missing = [s for s in definition.stages[:start_index]
-                   if not (tree / s).exists()]
-        if missing:
+        # Earlier stages must have succeeded before, or there is nothing to reuse.
+        unusable = runner.unusable_prior_stages(name, definition.stages[:start_index])
+        if unusable:
             print(f"error: cannot start at '{from_stage}': earlier stage(s) "
-                  f"{', '.join(missing)} have no prior output. run the full "
-                  f"pipeline first.", file=sys.stderr)
+                  f"{', '.join(unusable)} did not succeed or have no prior "
+                  f"output. run the full pipeline first.", file=sys.stderr)
             return 2
         if not assume_yes:
             if not _confirm_clear(

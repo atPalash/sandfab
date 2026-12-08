@@ -34,12 +34,11 @@ def _make_controlling_tty() -> None:
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def _job_env(job_data_dir, prev_output: str = "", extra_env=None) -> dict[str, str]:
+def _job_env(job_data_dir, extra_env=None) -> dict[str, str]:
     """A minimal, fully specified environment for a job's shell.
 
-    PREV carries the previous stage's combined output (empty for the first
-    stage), so a job can read the upstream result without a `cat` of a known
-    path. See runner._prev_stage_output for how it is built.
+    `extra_env` carries the handoff variables (RESULT, INPUTS_DIR, INPUT_FILE,
+    SANDFAB_JOB_DIR, ...) from context.prepare_job plus declared secrets.
     """
     data = str(job_data_dir)
     env = {
@@ -50,12 +49,6 @@ def _job_env(job_data_dir, prev_output: str = "", extra_env=None) -> dict[str, s
         # Include ~/.local/bin so user-installed CLIs (kiro-cli) are found.
         "PATH": "/home/sandfab/.local/bin:/usr/local/bin:/usr/bin:/bin:/opt/venv/bin",
         "TERM": "xterm-256color",
-        # Previous stage's output (empty on the first stage).
-        "PREV": prev_output,
-        # Paths to the context of all earlier stages (empty on the first stage).
-        "CONTEXT": "",
-        "CONTEXT_RAW": "",
-        "CONTEXT_DIR": "",
     }
     env.update(extra_env or {})
     return env
@@ -84,13 +77,10 @@ class _Subscriber:
 
 
 class PtySession:
-    def __init__(
-        self, script, job_data_dir, control_dir, prev_output="", extra_env=None
-    ) -> None:
+    def __init__(self, script, job_data_dir, control_dir, extra_env=None) -> None:
         self.script = list(script)
         self.job_data_dir = Path(job_data_dir)
         self.control_dir = Path(control_dir)
-        self.prev_output = prev_output
         self.extra_env = dict(extra_env or {})
         self.script_path = self.control_dir / "script.sh"
         self.log_path = self.control_dir / "console.log"
@@ -128,7 +118,7 @@ class PtySession:
             cwd=str(self.job_data_dir),
             start_new_session=True,
             preexec_fn=_make_controlling_tty,
-            env=_job_env(self.job_data_dir, self.prev_output, self.extra_env),
+            env=_job_env(self.job_data_dir, self.extra_env),
         )
         os.close(slave_fd)
         os.set_blocking(master_fd, False)
@@ -158,6 +148,26 @@ class PtySession:
         """
         await self._exited.wait()
         return self.exit_code
+
+    def drain(self) -> None:
+        """Copy output still buffered in the PTY into console.log.
+
+        The process can exit before the event loop has read its last bytes;
+        call this after wait() so the log is complete before it is used.
+        """
+        while self._master_fd is not None:
+            try:
+                chunk = os.read(self._master_fd, _READ_SIZE)
+            except OSError:  # BlockingIOError (nothing left) or EIO (closed)
+                return
+            if not chunk:
+                return
+            if self._log_fd is not None:
+                try:
+                    os.write(self._log_fd, chunk)
+                except OSError:
+                    pass
+            self._fan_out(chunk)
 
     # -- read loop and tee -------------------------------------------------
 
