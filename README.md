@@ -33,31 +33,55 @@ Add an existing YAML definition to the persistent work volume when needed:
 
 Stop the container with `./sandfab.sh down`. Use `./sandfab.sh reset` to also delete all stored definitions, runs, and outputs.
 
-## Tool setup
-
-Open the dashboard's **Terminals** view, create a container terminal, and run the logins there so credentials are available to pipeline jobs:
+After starting the container, open the dashboard's **Terminals** view and run
+the guided setup wizard:
 
 ```bash
-# GitHub Copilot
-copilot login
-
-# Kiro
-kiro-cli login
-
-# Claude Code: start the client, then choose /login
-claude
-
-# GitLab (use the company host and HTTPS)
-glab auth login --hostname gitlab.apps.ge-healthcare.net --git-protocol https --token <GITLAB_TOKEN>
-glab auth status
-git config --global credential.https://gitlab.apps.ge-healthcare.net.helper '!glab auth git-credential'
-# GitHub CLI, if needed by a pipeline
-gh auth login
+fuw.py
 ```
 
-Close the terminal when finished. Copilot, Kiro, Claude, GitLab, and GitHub credentials are stored in persistent named volumes, so container restarts and image rebuilds do not require login again. `reset` removes pipeline data but does not remove these tool credentials.
+## Tool setup
+
+Run the wizard in the dashboard's **Terminals** view. Answer `y` only for the
+tools you need. For Copilot, the wizard uses the OAuth device-code flow, which
+works inside the container without a localhost browser callback. After
+authentication, it finishes the selected tool setup:
+
+```bash
+fuw.py
+```
+
+Press Enter to skip any tool or MCP configuration. For Copilot, enter the
+one-time code shown in the terminal at `https://github.com/login/device`.
+Close the terminal when finished. Copilot,
+Kiro, Claude, GitLab, and GitHub credentials are stored in persistent named
+volumes, so container restarts and image rebuilds do not require login again.
+`reset` removes pipeline data but does not remove these tool credentials.
+
+The wizard runs the corresponding login commands interactively. If a
+troubleshooting or provider-specific flow requires it, commands can also be
+run manually in the terminal.
 
 Git jobs use HTTPS. Keep environment values and tokens in the persistent `.config` environment file, then source that file from the dashboard terminal before running a pipeline. Do not put tokens in pipeline YAML or scripts.
+
+## Optional PCS Engineering resources
+
+To install skills and agents from a local `pcs-ai-engineering` checkout, copy
+it into the persistent Sandfab work volume:
+
+```bash
+./sandfab.sh add /path/to/pcs-ai-engineering pcs-ai-engineering
+```
+
+In the dashboard's **Terminals** view, run:
+
+```bash
+cd /home/sandfab/work/pcs-ai-engineering
+bash ./scripts/assemble-copilot.sh --product-line premium-monitoring
+```
+
+This installs the shared PCS-wide resources and the Premium Monitoring
+Copilot skills and agents. MCP servers are not installed by this script.
 
 ## Pipeline definition
 

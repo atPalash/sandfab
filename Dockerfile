@@ -113,8 +113,10 @@ RUN git config --system --add credential.helper '!glab auth git-credential' \
 # under --userns=keep-id. Make the tree world-readable; drop copied bytecode.
 COPY sandfab /opt/sandfab/sandfab
 COPY examples /opt/sandfab/examples
+COPY fuw.py /usr/local/bin/fuw.py
 RUN find /opt/sandfab/sandfab -name __pycache__ -type d -prune -exec rm -rf {} + \
-    && chmod -R a+rX /opt/sandfab 
+    && chmod -R a+rX /opt/sandfab \
+    && chmod 0755 /usr/local/bin/fuw.py
 ENV PYTHONPATH=/opt/sandfab
 ENV PYTHONDONTWRITEBYTECODE=1
 

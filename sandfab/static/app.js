@@ -470,9 +470,10 @@
     return false;
   }
 
-  // Strip xterm mouse-tracking enable sequences (?1000h/?1002h/?1003h/?1006h/?1015h)
-  // so normal mouse drag always selects text in TUI apps like Copilot CLI.
-  const MOUSE_TRACKING_RE = /\x1b\[\?(?:1000|1002|1003|1006|1015)h/g;
+  // Strip mouse-tracking mode changes, including combined modes such as
+  // ?1000;1006h, so wheel events scroll xterm instead of entering the PTY.
+  const MOUSE_TRACKING_RE =
+    /\x1b\[\?(?:1000|1002|1003|1006|1015)(?:;(?:1000|1002|1003|1006|1015))*[hl]/g;
 
   function getAllXtermText(term) {
     const buf = term.buffer.active;
