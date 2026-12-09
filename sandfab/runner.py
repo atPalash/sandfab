@@ -285,7 +285,11 @@ async def execute_run(
     finally:
         # Cancel the timer on every exit from the loop, including the
         # timeout-driven CancelledError; a no-op if it already fired (FINDING 4).
-        if run.timer is not None:
+        # A timed-out task can finish unwinding after an explicit resume has
+        # installed a new task and timer; never cancel that replacement timer.
+        if run.timer is not None and (
+            run.task is None or asyncio.current_task() is run.task
+        ):
             run.timer.cancel()
 
 
@@ -293,12 +297,7 @@ async def execute_run(
 
 
 def _fire_timeout(run: RunState) -> None:
-    """The timer callback: freeze the run and cancel its task.
-
-    Leaves every PTY, its reader, and its _reap task in place; the only unwind
-    is run.task.cancel(), whose CancelledError must propagate through
-    gather -> run_job -> execute_run without touching any PTY.
-    """
+    """The timer callback: terminate all active job process groups."""
     if run.status != PipelineStatus.RUNNING:
         return
     run.status = PipelineStatus.TIMEDOUT
@@ -307,7 +306,9 @@ def _fire_timeout(run: RunState) -> None:
             if job.status in (JobStatus.RUNNING, JobStatus.WAIT):
                 job.status = JobStatus.TIMEDOUT
                 if job.pty is not None:
-                    job.pty.stop()  # SIGSTOP, PTY + reader left in place
+                    # A timeout must not leave a stopped process or descendant
+                    # alive.  PtySession.kill targets the complete job group.
+                    job.pty.kill()
     if run.task is not None:
         run.task.cancel()
     notify_state_change()
@@ -390,7 +391,10 @@ def resume(name: str) -> RunState:
         for job in stage.jobs:
             if job.status == JobStatus.TIMEDOUT:
                 if job.pty is not None:
-                    job.pty.cont()  # SIGCONT; same process continues
+                    # Timed-out processes were killed. Recreate the PTY on
+                    # resume rather than attempting to continue a dead tree.
+                    job.pty.close()
+                    job.pty = None
                 job.status = JobStatus.RUNNING
 
     if run.timer is not None:

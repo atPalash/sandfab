@@ -18,7 +18,6 @@ from sandfab.runner import (
     execute_run,
     mark_prior_stages_complete,
     poll_wait_states,
-    resume,
     start_run,
     start_stage,
 )
@@ -367,7 +366,7 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("## Input: ask/q", review_result)
         self.assertEqual(review_result.count("hello-from-q"), 2)
 
-    async def test_timeout_freeze_then_resume(self):
+    async def test_timeout_terminates_running_process(self):
         name = "freeze"
         definition = _definition(
             name,
@@ -391,9 +390,8 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 lambda: blocker.pty is not None
                 and blocker.status == JobStatus.RUNNING
             )
-            quick_pty = quick.pty
-
-            # Simulate the timer firing: SIGSTOP + task.cancel, PTYs untouched.
+            # Simulate the timer firing: the entire job process group is
+            # terminated, then the run task is cancelled.
             runner._fire_timeout(run)
             with self.assertRaises(asyncio.CancelledError):
                 await run.task
@@ -402,22 +400,14 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(quick.status, JobStatus.SUCCESS)
             self.assertEqual(quick.exit_code, 0)
             self.assertEqual(blocker.status, JobStatus.TIMEDOUT)
-            # PTY still open and the process not yet reaped (wait still pending).
-            self.assertIsNotNone(blocker.pty._master_fd)
-            self.assertIsNone(blocker.pty.exit_code)
+            # The timed-out process is reaped and cannot remain stopped/alive.
+            rc = await asyncio.wait_for(blocker.pty.wait(), timeout=5)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(blocker.pty.exit_code, rc)
             self.assertEqual(run.current_stage_index, 1)
 
-            # Resume: SIGCONT the same process, run continues at stage 2.
-            resume(name)
-            self.assertEqual(blocker.status, JobStatus.RUNNING)
-            blocker.pty.write(b"hello\n")
-            await asyncio.wait_for(run.task, timeout=20)
-
-        self.assertEqual(run.status, PipelineStatus.SUCCESS)
-        self.assertEqual(blocker.status, JobStatus.SUCCESS)
-        self.assertEqual(blocker.exit_code, 0)
-        # The prior-SUCCESS stage-1 job was never re-run (same PTY, still 0).
-        self.assertIs(quick.pty, quick_pty)
+        self.assertEqual(run.status, PipelineStatus.TIMEDOUT)
+        self.assertEqual(blocker.status, JobStatus.TIMEDOUT)
         self.assertEqual(quick.status, JobStatus.SUCCESS)
         self.assertEqual(quick.exit_code, 0)
 

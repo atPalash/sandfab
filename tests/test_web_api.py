@@ -485,7 +485,7 @@ class WebApiTest(unittest.TestCase):
             "CANCELLED",
         )
 
-    def test_resume_timedout_run(self):
+    def test_timeout_terminates_running_job(self):
         pipe = {
             "name": "resumable",
             "stages": ["run"],
@@ -500,17 +500,16 @@ class WebApiTest(unittest.TestCase):
         with patch.object(config, "TIMEOUT_SECONDS", 1):
             self.assertEqual(self.client.post("/api/pipelines/resumable/run").status_code, 200)
             _poll_until(
-                lambda: self.client.get("/api/pipelines/resumable").json()["status"] == "TIMEDOUT",
+                lambda: (
+                    self.client.get("/api/pipelines/resumable").json()["status"] == "TIMEDOUT"
+                    and registry.runs["resumable"].stages[0].jobs[0].pty.exit_code is not None
+                ),
                 timeout=5.0,
             )
 
-        with patch.object(config, "TIMEOUT_SECONDS", 30):
-            res = self.client.post("/api/pipelines/resumable/resume")
-            self.assertEqual(res.status_code, 200)
-            _poll_until(
-                lambda: self.client.get("/api/pipelines/resumable").json()["status"] == "SUCCESS",
-                timeout=10.0,
-            )
+        job = registry.runs["resumable"].stages[0].jobs[0]
+        self.assertEqual(job.status.value, "TIMEDOUT")
+        self.assertNotEqual(job.pty.exit_code, 0)
 
     # -- #11: WebSocket Terminal (live PTY + stdin + resize) ---------------
 

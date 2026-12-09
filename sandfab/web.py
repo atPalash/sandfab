@@ -1,6 +1,7 @@
 """FastAPI web server and REST/SSE/WebSocket API for the Sandfab dashboard."""
 
 import asyncio
+import hmac
 import json
 import os
 import time
@@ -34,6 +35,44 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 class RunRequest(BaseModel):
     confirm: bool = False
     from_stage: str | None = None
+
+
+def _schedule_state_path(name: str) -> Path:
+    return config.CONTROL_ROOT / "schedules" / f"{name}.json"
+
+
+def _schedule_attempts(name: str) -> int:
+    if name not in registry.scheduled_attempts:
+        try:
+            data = json.loads(_schedule_state_path(name).read_text(encoding="utf-8"))
+            registry.scheduled_attempts[name] = int(data.get("attempts", 0))
+        except (OSError, ValueError, TypeError):
+            registry.scheduled_attempts[name] = 0
+    return registry.scheduled_attempts[name]
+
+
+def _set_schedule_attempts(name: str, attempts: int) -> None:
+    attempts = max(0, attempts)
+    registry.scheduled_attempts[name] = attempts
+    path = _schedule_state_path(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"attempts": attempts}) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _authorized_schedule_override(request: Request) -> bool:
+    """Require the configured owner token for re-enabling an exhausted schedule."""
+    expected = os.environ.get("SANDFAB_SCHEDULE_OVERRIDE_TOKEN")
+    supplied = request.headers.get("authorization", "")
+    return bool(
+        expected
+        and supplied.startswith("Bearer ")
+        and hmac.compare_digest(supplied[7:], expected)
+    )
 
 
 class DuplicateRequest(BaseModel):
@@ -264,6 +303,13 @@ async def _scheduled_pipeline_loop() -> None:
                     PipelineStatus.TIMEDOUT.value,
                 ):
                     continue
+            attempts = _schedule_attempts(definition.name) + 1
+            _set_schedule_attempts(definition.name, attempts)
+            if attempts >= 3:
+                # Count this attempt before disabling, regardless of its
+                # eventual outcome.
+                schedule.enabled = False
+                _save_definition_atomic(definition)
             if current is not None:
                 runner.clear_run(current)
 
@@ -554,10 +600,21 @@ def create_app() -> FastAPI:
     # -- #4: Save edited pipeline definition -------------------------------
 
     @app.put("/api/pipelines/{name}")
-    async def update_pipeline(name: str, payload: PipelinePayload):
+    async def update_pipeline(name: str, payload: PipelinePayload, request: Request):
         old_path = _def_path(name)
         _load_definition(name)  # Ensure target exists and name is safe.
         defn = _validate_payload(payload)
+        if (
+            defn.schedule is not None
+            and defn.schedule.enabled
+            and _schedule_attempts(name) >= 3
+        ):
+            if not _authorized_schedule_override(request):
+                raise HTTPException(
+                    status_code=403,
+                    detail="schedule exhausted; authenticated owner override required",
+                )
+            _set_schedule_attempts(name, 0)
         if defn.name != name:
             run = registry.runs.get(name)
             if run is not None and run.status in (
@@ -580,6 +637,7 @@ def create_app() -> FastAPI:
                 registry.runs.pop(name, None)
             old_path.unlink(missing_ok=True)
             _status_path(name).unlink(missing_ok=True)
+            _schedule_state_path(name).unlink(missing_ok=True)
             registry.definitions.pop(name, None)
             runner.notify_state_change()
         else:
@@ -652,6 +710,7 @@ def create_app() -> FastAPI:
             registry.runs.pop(name, None)
         path.unlink(missing_ok=True)
         _status_path(name).unlink(missing_ok=True)
+        _schedule_state_path(name).unlink(missing_ok=True)
         registry.definitions.pop(name, None)
         runner.notify_state_change()
         return {"deleted": name}
@@ -720,6 +779,10 @@ def create_app() -> FastAPI:
         elif start_index > 0:
             runner.clear_stage_trees(name, defn.stages[start_index:])
 
+        # A successfully accepted manual run starts a fresh three-attempt
+        # schedule budget; it does not implicitly re-enable an exhausted
+        # schedule.
+        _set_schedule_attempts(name, 0)
         registry.definitions[name] = defn
         run = runner.build_run(defn)
         if start_index > 0:

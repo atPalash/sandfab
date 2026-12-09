@@ -51,7 +51,7 @@ def main() -> int:
     for directory in (HOME / ".copilot", HOME / ".claude",
                       HOME / ".kiro", HOME / ".config"):
         directory.mkdir(parents=True, exist_ok=True)
-
+    # kiro "startUrl": "https://gehc-master.awsapps.com/start/#/", "region": "us-east-1"
     logins = [
         CommandSpec("GitHub Copilot", ("copilot", "login", "--device-code")),
         CommandSpec("Kiro", ("kiro-cli", "login")),

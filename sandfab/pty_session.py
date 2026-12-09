@@ -108,10 +108,14 @@ class PtySession:
             str(self.log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644
         )
 
+        command = ["bash", "-e", str(self.script_path)]
+        if os.environ.get("SANDFAB_JOB_NETWORK", "inherit").lower() == "none":
+            # Network isolation is explicit at the process boundary.  The
+            # deployment must provide unshare(1) with the required capability;
+            # silently falling back would violate the default-deny policy.
+            command = ["unshare", "--net", "--", *command]
         self._proc = await asyncio.create_subprocess_exec(
-            "bash",
-            "-e",
-            str(self.script_path),
+            *command,
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -250,7 +254,30 @@ class PtySession:
         self._killpg(signal.SIGCONT)
 
     def kill(self) -> None:
+        """Terminate the job shell and descendants, including detached groups."""
         self._killpg(signal.SIGKILL)
+        root = self._proc.pid if self._proc is not None else None
+        if root is None:
+            return
+        descendants: dict[int, list[int]] = {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/stat", encoding="utf-8") as fh:
+                    fields = fh.read().rpartition(")")[2].split()
+                descendants.setdefault(int(fields[1]), []).append(int(entry))
+            except (OSError, IndexError, ValueError):
+                continue
+        pending = [root]
+        while pending:
+            parent = pending.pop()
+            for child in descendants.get(parent, ()):
+                pending.append(child)
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     def _killpg(self, sig: int) -> None:
         try:
