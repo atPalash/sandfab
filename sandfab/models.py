@@ -74,8 +74,10 @@ class PipelineDef(BaseModel):
 
 def load_pipeline_yaml(path) -> PipelineDef:
     with open(path, "r", encoding="utf-8") as fh:
-        text = fh.read()
+        return parse_pipeline_yaml_text(fh.read())
 
+
+def parse_pipeline_yaml_text(text: str) -> PipelineDef:
     try:
         data = yaml.load(text, Loader=DuplicateKeySafeLoader)
     except PipelineDefError:

@@ -161,6 +161,243 @@ class WebApiTest(unittest.TestCase):
         }
         self.assertEqual(self.client.post("/api/pipelines", json=empty_stage).status_code, 422)
 
+    # -- pipeline.yml YAML modal: validate ---------------------------------
+
+    def test_yaml_validate_returns_normalized_definition(self):
+        text = (
+            "name: pasted-pipe\n"
+            "stages: [build, test]\n"
+            "jobs:\n"
+            "  - name: compile\n"
+            "    stage: build\n"
+            "    script: |\n"
+            "      echo built\n"
+            "  - name: unit\n"
+            "    stage: test\n"
+            "    script: [echo tested]\n"
+            "    inputs: [build/compile]\n"
+            "secrets: [API_TOKEN]\n"
+            "timeout: 90\n"
+        )
+        resp = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertEqual(body["name"], "pasted-pipe")
+        self.assertEqual(body["stages"], ["build", "test"])
+        self.assertEqual(body["jobs"][0]["script"], ["echo built\n"])
+        self.assertIsNone(body["jobs"][0]["inputs"])
+        self.assertEqual(body["jobs"][1]["inputs"], ["build/compile"])
+        self.assertEqual(body["secrets"], ["API_TOKEN"])
+        self.assertEqual(body["timeout"], 90)
+        self.assertIsNone(body["schedule"])
+        # Validate persists nothing.
+        self.assertEqual(self.client.get("/api/pipelines").json()["pipelines"], [])
+
+    def test_yaml_validate_rejects_six_jobs_in_stage(self):
+        jobs = "\n".join(
+            f"  - name: j{i}\n    stage: build\n    script: ['true']" for i in range(6)
+        )
+        text = f"name: overloaded\nstages: [build]\njobs:\n{jobs}\n"
+        resp = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(resp.status_code, 422, resp.text)
+        self.assertIn("stage 'build' has 6 jobs", resp.json()["detail"])
+        self.assertEqual(self.client.get("/api/pipelines").json()["pipelines"], [])
+
+    def test_yaml_validate_rejects_invalid_definitions(self):
+        valid_job = "  - name: j1\n    stage: build\n    script: ['true']\n"
+        cases = {
+            "blank": ("", "must be a mapping"),
+            "non-mapping": ("- just\n- a\n- list\n", "must be a mapping"),
+            "syntax": ("name: [unclosed\n", "invalid YAML"),
+            "duplicate key": (
+                "name: dup\nname: dup2\nstages: [build]\njobs:\n" + valid_job,
+                "duplicate key 'name'",
+            ),
+            "unknown job key": (
+                "name: badjob\nstages: [build]\njobs:\n"
+                "  - name: j1\n    stage: build\n    script: ['true']\n    output: x.txt\n",
+                "invalid pipeline definition",
+            ),
+            "duplicate stage": (
+                "name: dupstage\nstages: [build, build]\njobs:\n" + valid_job,
+                "duplicate stage 'build'",
+            ),
+            "later-stage input": (
+                "name: later\nstages: [build, test]\njobs:\n"
+                "  - name: j1\n    stage: build\n    script: ['true']\n"
+                "    inputs: [test/j2]\n"
+                "  - name: j2\n    stage: test\n    script: ['true']\n",
+                "must come from an earlier stage",
+            ),
+            "unknown input job": (
+                "name: unknownin\nstages: [build, test]\njobs:\n"
+                "  - name: j1\n    stage: build\n    script: ['true']\n"
+                "  - name: j2\n    stage: test\n    script: ['true']\n"
+                "    inputs: [build/nope]\n",
+                "references unknown job",
+            ),
+            "bad cron": (
+                "name: badcron\nstages: [build]\njobs:\n" + valid_job
+                + "schedule: {cron: 'not cron', enabled: true}\n",
+                "invalid schedule cron",
+            ),
+            "empty script": (
+                "name: emptyscript\nstages: [build]\njobs:\n"
+                "  - name: j1\n    stage: build\n    script: []\n",
+                "script must not be empty",
+            ),
+            "blank name": (
+                "name: ''\nstages: [build]\njobs:\n" + valid_job,
+                "invalid pipeline name ''",
+            ),
+            "invalid secret name": (
+                "name: badsecret\nstages: [build]\njobs:\n" + valid_job
+                + "secrets: ['1BAD']\n",
+                "invalid secret name '1BAD'",
+            ),
+            "timeout below one second": (
+                "name: badtimeout\nstages: [build]\njobs:\n" + valid_job
+                + "timeout: 0\n",
+                "timeout must be at least 1 second",
+            ),
+            "blank script lines": (
+                "name: blankscript\nstages: [build]\njobs:\n"
+                "  - name: j1\n    stage: build\n    script: ['   ']\n",
+                "script is blank",
+            ),
+        }
+        for label, (text, needle) in cases.items():
+            with self.subTest(label=label):
+                resp = self.client.post(
+                    "/api/pipeline-yaml/validate", json={"yaml": text}
+                )
+                self.assertEqual(resp.status_code, 422, resp.text)
+                detail = resp.json()["detail"]
+                self.assertIsInstance(detail, str)
+                self.assertIn(needle, detail)
+        self.assertEqual(self.client.get("/api/pipelines").json()["pipelines"], [])
+
+    def test_yaml_validate_absent_optionals_are_null_or_empty(self):
+        text = (
+            "name: bare\nstages: [build]\njobs:\n"
+            "  - name: j1\n    stage: build\n    script: ['true']\n"
+        )
+        resp = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertIsNone(body["jobs"][0]["inputs"])
+        self.assertEqual(body["secrets"], [])
+        self.assertIsNone(body["timeout"])
+        self.assertIsNone(body["schedule"])
+
+    def test_yaml_validate_ignores_unknown_top_level_keys(self):
+        # Loader parity (Q14): unknown top-level keys ignored in v1.
+        text = (
+            "name: stray\nstages: [build]\noutputs: [x.txt]\njobs:\n"
+            "  - name: j1\n    stage: build\n    script: ['true']\n"
+        )
+        resp = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["name"], "stray")
+
+    def test_yaml_generate_returns_canonical_yaml_and_persists_nothing(self):
+        import yaml as _yaml
+
+        payload = {
+            "name": "gen-pipe",
+            "stages": ["build", "test"],
+            "jobs": [
+                {"name": "compile", "stage": "build", "script": ["echo a: b", "echo 'q'"]},
+                {"name": "unit", "stage": "test", "script": ["echo tested"], "inputs": []},
+            ],
+            "secrets": ["API_TOKEN"],
+            "timeout": 120,
+            "schedule": {"cron": "30 8 * * *", "enabled": True},
+        }
+        resp = self.client.post("/api/pipeline-yaml/generate", json=payload)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        text = resp.json()["yaml"]
+        parsed = _yaml.safe_load(text)
+        self.assertEqual(
+            list(parsed.keys()),
+            ["name", "stages", "jobs", "secrets", "timeout", "schedule"],
+        )
+        self.assertEqual(parsed["name"], "gen-pipe")
+        self.assertEqual(
+            parsed["jobs"][0],
+            {"name": "compile", "stage": "build", "script": ["echo a: b", "echo 'q'"]},
+        )
+        # inputs: [] kept, inputs: null omitted by canonical dump.
+        self.assertEqual(parsed["jobs"][1]["inputs"], [])
+        self.assertEqual(parsed["secrets"], ["API_TOKEN"])
+        self.assertEqual(parsed["timeout"], 120)
+        self.assertEqual(parsed["schedule"], {"cron": "30 8 * * *", "enabled": True})
+        # Generated YAML must itself validate.
+        checked = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(checked.status_code, 200, checked.text)
+        # Persists nothing.
+        self.assertEqual(self.client.get("/api/pipelines").json()["pipelines"], [])
+        self.assertFalse((config.DEFINITIONS_ROOT / "gen-pipe.yml").exists())
+
+    def test_yaml_generate_omits_unset_optionals_and_renders_blank_name(self):
+        import yaml as _yaml
+
+        # Create-view default state (Q13): blank name still renders as YAML.
+        payload = {
+            "name": "",
+            "stages": ["build"],
+            "jobs": [
+                {"name": "compile", "stage": "build", "script": ['echo "hello from sandfab"']}
+            ],
+            "secrets": [],
+            "timeout": 3600,
+            "schedule": {"cron": "0 9 * * *", "enabled": False},
+        }
+        resp = self.client.post("/api/pipeline-yaml/generate", json=payload)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        parsed = _yaml.safe_load(resp.json()["yaml"])
+        self.assertEqual(parsed["name"], "")
+        self.assertEqual(list(parsed.keys()), ["name", "stages", "jobs", "timeout", "schedule"])
+        self.assertNotIn("secrets", parsed)
+
+        # Unset timeout/schedule and null inputs are omitted from the dump.
+        bare = {
+            "name": "bare-gen",
+            "stages": ["build"],
+            "jobs": [{"name": "j1", "stage": "build", "script": ["true"], "inputs": None}],
+            "secrets": [],
+            "timeout": None,
+            "schedule": None,
+        }
+        resp = self.client.post("/api/pipeline-yaml/generate", json=bare)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        parsed = _yaml.safe_load(resp.json()["yaml"])
+        self.assertEqual(list(parsed.keys()), ["name", "stages", "jobs"])
+        self.assertNotIn("inputs", parsed["jobs"][0])
+
+    def test_yaml_apply_then_save_rewrites_canonically(self):
+        # Backend half of Apply+Save: a string/block script saved through the
+        # existing create path is stored as a list; inputs null is omitted
+        # from the stored file while [] is kept.
+        import yaml as _yaml
+
+        text = (
+            "name: roundtrip\nstages: [build, test]\njobs:\n"
+            "  - name: compile\n    stage: build\n    script: |\n      echo built\n"
+            "  - name: unit\n    stage: test\n    script: [echo tested]\n    inputs: []\n"
+        )
+        checked = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(checked.status_code, 200, checked.text)
+        created = self.client.post("/api/pipelines", json=checked.json())
+        self.assertEqual(created.status_code, 201, created.text)
+        stored = _yaml.safe_load(
+            (config.DEFINITIONS_ROOT / "roundtrip.yml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(list(stored.keys()), ["name", "stages", "jobs"])
+        self.assertEqual(stored["jobs"][0]["script"], ["echo built\n"])
+        self.assertNotIn("inputs", stored["jobs"][0])
+        self.assertEqual(stored["jobs"][1]["inputs"], [])
+
     # -- #3 & #4: Get & Update (PUT) ---------------------------------------
 
     def test_get_and_put_pipeline(self):
