@@ -107,6 +107,19 @@ RUN curl -fsSL -o /tmp/gh.deb \
 RUN git config --system --add credential.helper '!glab auth git-credential' \
     && git config --system --add credential.https://github.com.helper '!gh auth git-credential'
 
+# Git completion for interactive login shells (dashboard Terminals and
+# `./sandfab.sh shell` are both `bash -l`, which sources /etc/profile.d/*.sh).
+# Source the completion file shipped by the git package itself; the guard
+# skips silently if it is ever missing, and the prompt (PS1) is untouched.
+# The build-time `test -r` fails the build if the path ever moves.
+RUN test -r /usr/share/bash-completion/completions/git \
+    && printf '%s\n' \
+        'if [ -r /usr/share/bash-completion/completions/git ]; then' \
+        '    . /usr/share/bash-completion/completions/git' \
+        'fi' \
+        > /etc/profile.d/git-completion.sh \
+    && chmod 0644 /etc/profile.d/git-completion.sh
+
 # Engine code and bundled example pipelines (read-only under /opt); PYTHONPATH
 # makes the package importable. Normalize permissions: source files may carry
 # restrictive host modes (0600), which the non-root sandfab user could not read

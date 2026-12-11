@@ -166,6 +166,24 @@ class ContainerIntegrationTest(unittest.TestCase):
         self.assertIn("  build\tRUNNING", cancelled_status.stdout)
         self.assertIn("    job\tRUNNING", cancelled_status.stdout)
 
+    def test_git_completion_registered_in_login_shell(self):
+        result = self._exec("bash", "-l", "-c", "complete -p git")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("-F", result.stdout)
+        self.assertTrue(result.stdout.rstrip().endswith("git"), result.stdout)
+
+    def test_login_shell_silent_without_git_completion_file(self):
+        path = "/usr/share/bash-completion/completions/git"
+        hidden = path + ".sandfab-test-hidden"
+        self._exec("sudo", "-n", "mv", path, hidden)
+        try:
+            result = self._exec("bash", "-l", "-c", "echo login-ok")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "login-ok")
+            self.assertEqual(result.stderr, "")
+        finally:
+            self._exec("sudo", "-n", "mv", hidden, path)
+
     def test_similar_pipeline_names_do_not_collide(self):
         self._write_pipeline("demo-ai", ["sleep 5", "echo ai"])
         self._write_pipeline("demo", ["sleep 5", "echo demo"])
