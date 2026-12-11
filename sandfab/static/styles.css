@@ -580,6 +580,32 @@ body {
   padding-top: 10px;
   border-top: 1px solid var(--border);
 }
+.ed-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+}
+.ed-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(860px, 94vw);
+  max-height: 90vh;
+  padding: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+.ed-modal-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.ed-modal-error { border: 1px solid var(--border); border-radius: 5px; }
+.ed-yaml-textarea { flex: 1; min-height: 320px; resize: vertical; }
+.ed-modal-foot { display: flex; align-items: center; gap: 8px; }
+.ed-modal-spacer { flex: 1; }
 .bf-empty {
   text-align: center;
   padding: 28px 16px;
