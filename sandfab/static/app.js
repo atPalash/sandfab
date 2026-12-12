@@ -53,6 +53,8 @@
       selectedStageIdx: 0,
       selectedJobIdx: 0,
       openStageMenu: null,
+      railScrollTop: 0,
+      railRevealPending: false,
       isActive: false,
       dirty: false,
       error: "",
@@ -699,6 +701,8 @@
       selectedStageIdx: 0,
       selectedJobIdx: 0,
       openStageMenu: null,
+      railScrollTop: 0,
+      railRevealPending: false,
       isActive: false,
       dirty: false,
       error: "",
@@ -746,6 +750,8 @@
       selectedStageIdx: 0,
       selectedJobIdx: 0,
       openStageMenu: null,
+      railScrollTop: 0,
+      railRevealPending: false,
       isActive: base.isActive,
       dirty: base.dirty,
       error: "",
@@ -792,6 +798,7 @@
         ed.stages[targetIdx].jobs.push(job);
         ed.selectedStageIdx = targetIdx;
         ed.selectedJobIdx = ed.stages[targetIdx].jobs.length - 1;
+        ed.railRevealPending = true;
       }
     }
   }
@@ -1207,7 +1214,7 @@
       }).join("");
 
       return `
-        <div class="ed-stage">
+        <div class="ed-stage" data-stage-card="${sIdx}">
           <div class="ed-stage-top">
             <span><span class="st-num">${num}</span> <strong>${esc(st.name)}</strong></span>
             <span class="bf-actions">
@@ -1273,7 +1280,9 @@
               <strong>Stages (top &rarr; bottom)</strong>
               <button class="bf-btn bf-btn-sm" id="ed-add-stage">+ Stage</button>
             </div>
-            ${stagesHtml}
+            <div class="ed-rail-list">
+              ${stagesHtml}
+            </div>
           </aside>
 
           <section class="ed-main" aria-label="Edit selected job">
@@ -1687,7 +1696,38 @@
     `;
   }
 
+  // The stage menu lives inside the scrolling rail, where an absolutely
+  // positioned popup is clipped at the scrollport edge. Pin it fixed,
+  // placed by rail-scroll.js so it stays fully in the viewport.
+  function positionOpenStageMenu() {
+    const ed = state.editor;
+    if (ed.openStageMenu === null || ed.openStageMenu === undefined) return;
+    const btn = appEl.querySelector(`[data-stage-menu="${ed.openStageMenu}"]`);
+    const pop = btn && btn.closest(".menu-wrap") && btn.closest(".menu-wrap").querySelector(".menu-pop");
+    if (!btn || !pop) return;
+    const btnRect = btn.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    const place = RailScroll.computeMenuPlacement({
+      buttonTop: btnRect.top,
+      buttonBottom: btnRect.bottom,
+      buttonRight: btnRect.right,
+      menuWidth: popRect.width,
+      menuHeight: popRect.height,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+    pop.style.position = "fixed";
+    pop.style.top = `${place.top}px`;
+    pop.style.left = `${place.left}px`;
+    pop.style.right = "auto";
+    pop.style.zIndex = "60";
+  }
+
   function render() {
+    if (state.view === "editor") {
+      const list = appEl.querySelector(".ed-rail-list");
+      if (list) state.editor.railScrollTop = list.scrollTop;
+    }
     let inner = "";
     if (state.view === "dashboard") {
       document.title = "Sandfab — Pipelines";
@@ -1703,6 +1743,32 @@
       inner = renderAnalyticsHtml();
     }
     appEl.innerHTML = renderLayoutHtml(inner);
+    if (state.view === "editor") {
+      const list = appEl.querySelector(".ed-rail-list");
+      if (list) {
+        list.scrollTop = RailScroll.clampScrollTop(
+          state.editor.railScrollTop || 0, list.scrollHeight, list.clientHeight);
+        if (state.editor.railRevealPending) {
+          state.editor.railRevealPending = false;
+          const target = list.querySelector(
+            `[data-select-job="${state.editor.selectedStageIdx}:${state.editor.selectedJobIdx}"]`)
+            || list.querySelector(`[data-stage-card="${state.editor.selectedStageIdx}"]`);
+          if (target) {
+            const listRect = list.getBoundingClientRect();
+            const targetRect = target.getBoundingClientRect();
+            list.scrollTop = RailScroll.revealScrollTop({
+              scrollTop: list.scrollTop,
+              clientHeight: list.clientHeight,
+              scrollHeight: list.scrollHeight,
+              targetTop: list.scrollTop + (targetRect.top - listRect.top),
+              targetHeight: targetRect.height,
+            });
+          }
+        }
+        state.editor.railScrollTop = list.scrollTop;
+      }
+      positionOpenStageMenu();
+    }
     if (
       state.view === "dashboard" &&
       state.term.open &&
@@ -1890,6 +1956,7 @@
       });
       ed.selectedStageIdx = ed.stages.length - 1;
       ed.selectedJobIdx = 0;
+      ed.railRevealPending = true;
       ed.dirty = true;
       render();
       return;
@@ -1902,6 +1969,7 @@
       st.jobs.push({ name: `job-${st.jobs.length + 1}`, scriptText: "echo \"running\"", inputsText: "" });
       ed.selectedStageIdx = sIdx;
       ed.selectedJobIdx = st.jobs.length - 1;
+      ed.railRevealPending = true;
       ed.dirty = true;
       render();
       return;
@@ -1912,6 +1980,7 @@
       if (i > 0) {
         [ed.stages[i - 1], ed.stages[i]] = [ed.stages[i], ed.stages[i - 1]];
         ed.selectedStageIdx = i - 1;
+        ed.railRevealPending = true;
         ed.dirty = true;
         render();
       }
@@ -1923,6 +1992,7 @@
       if (i < ed.stages.length - 1) {
         [ed.stages[i + 1], ed.stages[i]] = [ed.stages[i], ed.stages[i + 1]];
         ed.selectedStageIdx = i + 1;
+        ed.railRevealPending = true;
         ed.dirty = true;
         render();
       }
@@ -1975,6 +2045,17 @@
       return;
     }
   });
+
+  // Track rail scrolling (capture: scroll events do not bubble) so the
+  // next re-render restores the position the user left the rail at.
+  appEl.addEventListener("scroll", (ev) => {
+    const list = ev.target && ev.target.closest ? ev.target.closest(".ed-rail-list") : null;
+    if (!list) return;
+    state.editor.railScrollTop = list.scrollTop;
+    positionOpenStageMenu();
+  }, true);
+
+  window.addEventListener("resize", () => positionOpenStageMenu());
 
   appEl.addEventListener("input", async (ev) => {
     if (ev.target.id === "search-input") {

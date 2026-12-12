@@ -520,6 +520,23 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  position: sticky;
+  top: 0;
+  align-self: start;
+  max-height: 100vh;
+}
+.ed-rail-list {
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+}
+@media (max-width: 720px) {
+  .ed-rail { position: static; max-height: none; align-self: stretch; }
+  .ed-rail-list { overflow: visible; flex: none; }
 }
 .ed-stage {
   border: 1px solid var(--border);
