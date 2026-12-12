@@ -53,9 +53,9 @@ services:
       HOME: /home/sandfab
       SANDFAB_WORK_ROOT: /home/sandfab/work
       SANDFAB_PORT: "8000"
-      # Jobs are launched in a network namespace with no interfaces.  Publish
-      # actions must be explicitly brokered by the owner outside the job.
-      SANDFAB_JOB_NETWORK: "none"
+      # SANDFAB_JOB_NETWORK unset (= inherit): jobs share the container
+      # network so gh/copilot calls work. "none" needs CAP_SYS_ADMIN for
+      # unshare --net, which this keep-id container does not have.
       PYTHONDONTWRITEBYTECODE: "1"
 
     restart: unless-stopped
