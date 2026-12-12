@@ -475,6 +475,9 @@
 
   // Strip mouse-tracking mode changes, including combined modes such as
   // ?1000;1006h, so wheel events scroll xterm instead of entering the PTY.
+  // Job terminals only: interactive shells (attachActiveShell) pass these
+  // sequences through untouched, so an application that requests mouse
+  // tracking there (e.g. Copilot interactive) owns wheel/click events.
   const MOUSE_TRACKING_RE =
     /\x1b\[\?(?:1000|1002|1003|1006|1015)(?:;(?:1000|1002|1003|1006|1015))*[hl]/g;
 
@@ -1475,7 +1478,7 @@
     ws.onmessage = (ev) => {
       if (state.shells.ws !== ws) return;
       if (typeof ev.data === "string") {
-        term.write(ev.data.replace(MOUSE_TRACKING_RE, ""));
+        term.write(ev.data);
       }
     };
     ws.onclose = async () => {
