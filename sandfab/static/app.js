@@ -56,6 +56,7 @@
       isActive: false,
       dirty: false,
       error: "",
+      yamlModal: null, // null | { text, originalText, error, loading }
     },
     sse: null,
   };
@@ -701,6 +702,7 @@
       isActive: false,
       dirty: false,
       error: "",
+      yamlModal: null,
     };
   }
 
@@ -717,14 +719,9 @@
     return value.split(/[\s,]+/).filter(Boolean);
   }
 
-  async function loadEditor(name) {
-    const res = await api(`/api/pipelines/${encodeURIComponent(name)}`);
-    if (!res.ok || !res.data) {
-      showToast(res.data?.detail || `Pipeline '${name}' not found`);
-      navigate("/pipelines");
-      return;
-    }
-    const d = res.data;
+  // Definition JSON -> editor state. Shared by loadEditor and YAML Apply
+  // so Apply (Q12) is exactly the load mapping, dirty flag aside.
+  function definitionToEditorState(d, base) {
     const stages = d.stages.map((stName) => ({
       name: stName,
       jobs: d.jobs
@@ -735,9 +732,9 @@
           inputsText: inputsToText(j.inputs),
         })),
     }));
-    state.editor = {
-      isNew: false,
-      originalName: d.name,
+    return {
+      isNew: base.isNew,
+      originalName: base.originalName,
       name: d.name,
       secrets: Array.isArray(d.secrets) ? d.secrets : [],
       timeoutMinutes: Number.isInteger(d.timeout) && d.timeout > 0
@@ -749,10 +746,27 @@
       selectedStageIdx: 0,
       selectedJobIdx: 0,
       openStageMenu: null,
+      isActive: base.isActive,
+      dirty: base.dirty,
+      error: "",
+      yamlModal: null,
+    };
+  }
+
+  async function loadEditor(name) {
+    const res = await api(`/api/pipelines/${encodeURIComponent(name)}`);
+    if (!res.ok || !res.data) {
+      showToast(res.data?.detail || `Pipeline '${name}' not found`);
+      navigate("/pipelines");
+      return;
+    }
+    const d = res.data;
+    state.editor = definitionToEditorState(d, {
+      isNew: false,
+      originalName: d.name,
       isActive: Boolean(d.is_active),
       dirty: false,
-      error: "",
-    };
+    });
   }
 
   function syncSelectedJobFromForm() {
@@ -782,10 +796,11 @@
     }
   }
 
-  async function saveEditor() {
+  // Editor state -> PipelinePayload JSON. Shared by Save and YAML generate
+  // so the modal shows exactly what Save would persist (Q1/Q15).
+  function buildEditorPayload() {
     syncSelectedJobFromForm();
     const ed = state.editor;
-    ed.error = "";
 
     const nameEl = document.getElementById("ed-pipe-name");
     if (nameEl) ed.name = nameEl.value.trim();
@@ -818,7 +833,7 @@
       }
     }
 
-    const payload = {
+    return {
       name: ed.name,
       stages,
       jobs,
@@ -826,6 +841,12 @@
       timeout: timeoutSeconds,
       schedule: scheduleCron ? { cron: scheduleCron, enabled: ed.scheduleEnabled } : null,
     };
+  }
+
+  async function saveEditor() {
+    const ed = state.editor;
+    ed.error = "";
+    const payload = buildEditorPayload();
     const url = ed.isNew
       ? "/api/pipelines"
       : `/api/pipelines/${encodeURIComponent(ed.originalName)}`;
@@ -842,6 +863,83 @@
     ed.dirty = false;
     showToast(ed.isNew ? `Created ${ed.name}` : `Saved ${ed.name}`);
     navigate("/pipelines");
+  }
+
+  // -- pipeline.yml modal (show/edit YAML, Apply only; Save persists) ----
+
+  async function openYamlModal() {
+    const ed = state.editor;
+    const payload = buildEditorPayload();
+    const modal = { text: "", originalText: "", error: "", loading: true };
+    ed.yamlModal = modal;
+    render();
+    const res = await api("/api/pipeline-yaml/generate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (state.editor !== ed || ed.yamlModal !== modal) return;
+    if (!res.ok) {
+      ed.yamlModal = null;
+      ed.error = typeof res.data?.detail === "string"
+        ? res.data.detail
+        : "Could not generate pipeline.yml";
+      render();
+      return;
+    }
+    const text = res.data?.yaml || "";
+    modal.text = text;
+    modal.originalText = text;
+    modal.loading = false;
+    render();
+  }
+
+  function closeYamlModal() {
+    const ed = state.editor;
+    const modal = ed.yamlModal;
+    if (!modal) return;
+    const textarea = document.getElementById("ed-yaml-text");
+    const current = textarea ? textarea.value : modal.text;
+    if (!modal.loading
+      && current !== modal.originalText
+      && !window.confirm("Discard edited pipeline.yml?")) {
+      return;
+    }
+    ed.yamlModal = null;
+    render();
+  }
+
+  async function applyYamlModal() {
+    const ed = state.editor;
+    const modal = ed.yamlModal;
+    if (!modal) return;
+    const textarea = document.getElementById("ed-yaml-text");
+    if (textarea) modal.text = textarea.value;
+    const res = await api("/api/pipeline-yaml/validate", {
+      method: "POST",
+      body: JSON.stringify({ yaml: modal.text }),
+    });
+    if (state.editor !== ed || ed.yamlModal !== modal) return;
+    if (!res.ok) {
+      modal.error = typeof res.data?.detail === "string"
+        ? res.data.detail
+        : "Validation failed";
+      render();
+      return;
+    }
+    state.editor = definitionToEditorState(res.data, {
+      isNew: ed.isNew,
+      originalName: ed.originalName,
+      isActive: ed.isActive,
+      dirty: true,
+    });
+    render();
+  }
+
+  async function copyYamlModal() {
+    const textarea = document.getElementById("ed-yaml-text");
+    const text = textarea ? textarea.value : (state.editor.yamlModal?.text || "");
+    const ok = await copyText(text);
+    showToast(ok ? "Copied pipeline.yml" : "Copy failed");
   }
 
   // -- Renderers ---------------------------------------------------------
@@ -1142,6 +1240,7 @@
           </div>
           <div class="bf-actions bf-wrap">
             ${ed.dirty ? `<span class="bf-pill bf-pill-active">&#9679; Unsaved changes</span>` : ""}
+            <button class="bf-btn" id="ed-show-yaml">Show pipeline.yml</button>
             <button class="bf-btn" id="ed-cancel">Cancel</button>
             <button class="bf-btn bf-btn-primary" id="ed-save">Save pipeline</button>
           </div>
@@ -1212,6 +1311,24 @@
             ` : `<div class="bf-empty">Select a job on the left to edit it.</div>`}
           </section>
         </div>
+
+        ${ed.yamlModal ? `
+        <div class="ed-modal-backdrop" id="ed-yaml-backdrop">
+          <div class="ed-modal" role="dialog" aria-modal="true" aria-label="pipeline.yml">
+            <div class="ed-modal-head">
+              <strong>pipeline.yml</strong>
+              <span class="bf-sm">Edit or paste a whole pipeline definition, then Apply. Nothing is saved until you press Save pipeline.</span>
+            </div>
+            ${ed.yamlModal.error ? `<div class="ed-error ed-modal-error">${esc(ed.yamlModal.error)}</div>` : ""}
+            <textarea class="ed-textarea ed-yaml-textarea" id="ed-yaml-text" spellcheck="false">${esc(ed.yamlModal.loading ? "Generating pipeline.yml..." : ed.yamlModal.text)}</textarea>
+            <div class="ed-modal-foot">
+              <button class="bf-btn bf-btn-sm" id="ed-yaml-copy">Copy YAML</button>
+              <span class="ed-modal-spacer"></span>
+              <button class="bf-btn" id="ed-yaml-cancel">Cancel</button>
+              <button class="bf-btn bf-btn-primary" id="ed-yaml-apply" ${ed.yamlModal.loading ? "disabled" : ""}>Apply YAML</button>
+            </div>
+          </div>
+        </div>` : ""}
       </div>
     `;
   }
@@ -1600,6 +1717,7 @@
   // -- Event delegation --------------------------------------------------
 
   appEl.addEventListener("click", async (ev) => {
+    if (ev.target.id === "ed-yaml-backdrop") { closeYamlModal(); return; }
     const t = ev.target.closest("button, a, th, .ed-job, .bf-pipe-cell, .sf-term-tab");
     if (!t) {
       if (state.openMenu !== null || state.editor.openStageMenu !== null) {
@@ -1637,6 +1755,10 @@
       return;
     }
     if (t.id === "ed-save") { await saveEditor(); return; }
+    if (t.id === "ed-show-yaml") { await openYamlModal(); return; }
+    if (t.id === "ed-yaml-apply") { await applyYamlModal(); return; }
+    if (t.id === "ed-yaml-copy") { await copyYamlModal(); return; }
+    if (t.id === "ed-yaml-cancel") { closeYamlModal(); return; }
     if (t.id === "sort-name") {
       state.sortOrder = state.sortOrder === "asc" ? "desc" : "asc";
       await fetchPipelines();
@@ -1867,6 +1989,10 @@
       renderTerminalBodyOnly();
       return;
     }
+    if (ev.target.id === "ed-yaml-text") {
+      if (state.editor.yamlModal) state.editor.yamlModal.text = ev.target.value;
+      return;
+    }
     if (ev.target.id === "ed-pipe-name") {
       state.editor.name = ev.target.value;
       state.editor.dirty = true;
@@ -1889,6 +2015,10 @@
       const [stName, jbName] = ev.target.value.split("::");
       await openJobTerminal(state.term.pipeline, stName, jbName, false);
     }
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.editor.yamlModal) closeYamlModal();
   });
 
   connectSSE();

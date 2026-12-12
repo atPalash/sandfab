@@ -24,6 +24,7 @@ from sandfab.models import (
     ScheduleDef,
     is_safe_name,
     load_pipeline_yaml,
+    parse_pipeline_yaml_text,
     validate_pipeline_def,
 )
 from sandfab.shell_session import ShellManager
@@ -108,6 +109,10 @@ class PipelinePayload(BaseModel):
     schedule: ScheduleDef | None = None
 
 
+class YamlValidateRequest(BaseModel):
+    yaml: str
+
+
 # -- definition storage helpers --------------------------------------------
 
 def _def_path(name: str) -> Path:
@@ -143,9 +148,7 @@ def _list_definitions() -> list[PipelineDef]:
     return result
 
 
-def _save_definition_atomic(definition: PipelineDef) -> Path:
-    path = _def_path(definition.name)
-    config.DEFINITIONS_ROOT.mkdir(parents=True, exist_ok=True)
+def _definition_to_data(definition: PipelineDef) -> dict:
     data = {
         "name": definition.name,
         "stages": list(definition.stages),
@@ -165,6 +168,35 @@ def _save_definition_atomic(definition: PipelineDef) -> Path:
         data["timeout"] = definition.timeout
     if definition.schedule is not None:
         data["schedule"] = definition.schedule.dict(exclude_none=True)
+    return data
+
+
+def _definition_to_json(definition: PipelineDef) -> dict:
+    return {
+        "name": definition.name,
+        "stages": list(definition.stages),
+        "jobs": [
+            {
+                "name": j.name,
+                "stage": j.stage,
+                "script": list(j.script),
+                "inputs": None if j.inputs is None else list(j.inputs),
+            }
+            for j in definition.jobs
+        ],
+        "secrets": list(definition.secrets),
+        "timeout": definition.timeout,
+        "schedule": (
+            definition.schedule.dict(exclude_none=True)
+            if definition.schedule is not None else None
+        ),
+    }
+
+
+def _save_definition_atomic(definition: PipelineDef) -> Path:
+    path = _def_path(definition.name)
+    config.DEFINITIONS_ROOT.mkdir(parents=True, exist_ok=True)
+    data = _definition_to_data(definition)
     tmp = path.with_suffix(".yml.tmp")
     tmp.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     os.replace(tmp, path)
@@ -596,6 +628,32 @@ def create_app() -> FastAPI:
             "is_active": summary["is_active"],
             "has_wait": summary["has_wait"],
         }
+
+    # -- pipeline.yml modal: generate canonical YAML / validate YAML text --
+    # Neither operation persists anything; Apply + existing Save stay separate.
+
+    @app.post("/api/pipeline-yaml/generate")
+    async def generate_pipeline_yaml(payload: PipelinePayload):
+        # Dump shape only, no cross-field validation: Create-view editor
+        # state (e.g. blank name) must still render as editable YAML (Q13);
+        # submitted text is fully validated by the validate operation.
+        defn = PipelineDef(
+            name=payload.name,
+            stages=payload.stages,
+            jobs=payload.jobs,
+            secrets=payload.secrets,
+            timeout=payload.timeout,
+            schedule=payload.schedule,
+        )
+        return {"yaml": yaml.safe_dump(_definition_to_data(defn), sort_keys=False)}
+
+    @app.post("/api/pipeline-yaml/validate")
+    async def validate_pipeline_yaml(body: YamlValidateRequest):
+        try:
+            defn = parse_pipeline_yaml_text(body.yaml)
+        except PipelineDefError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _definition_to_json(defn)
 
     # -- #4: Save edited pipeline definition -------------------------------
 

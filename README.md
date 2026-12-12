@@ -64,6 +64,8 @@ run manually in the terminal.
 
 Git jobs use HTTPS. Keep environment values and tokens in the persistent `.config` environment file, then source that file from the dashboard terminal before running a pipeline. Do not put tokens in pipeline YAML or scripts.
 
+**Git completion:** Interactive login shells in the container (dashboard Terminals and `./sandfab.sh shell`) complete `git` automatically — subcommands, options, branches, tags, remotes, and paths. Type `git che` and press Tab to get `git checkout`. No setup is needed, the shell prompt is unchanged, and if the completion file shipped with `git` is ever missing, shell startup simply skips it silently.
+
 ## Optional PCS Engineering resources
 
 To install skills and agents from a local `pcs-ai-engineering` checkout, copy
