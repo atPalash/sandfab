@@ -60,9 +60,17 @@ services:
 
     restart: unless-stopped
 
+# Pin exact names: podman-compose otherwise prefixes them with the project
+# (sandfab_sandfab-work, ...), creating empty volumes separate from the
+# pre-existing sandfab-work etc. volumes, hiding existing pipelines.
 volumes:
   sandfab-work:
+    name: sandfab-work
   sandfab-copilot:
+    name: sandfab-copilot
   sandfab-claude:
+    name: sandfab-claude
   sandfab-kiro:
+    name: sandfab-kiro
   sandfab-config:
+    name: sandfab-config
