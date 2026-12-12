@@ -775,6 +775,11 @@ body {
   overflow: hidden;
 }
 
+/* App owns the terminal (alternate buffer): no stray viewport scrollbar. */
+.xterm-app-control .xterm-viewport {
+  overflow-y: hidden !important;
+  scrollbar-width: none;
+}
 .sf-shell-foot {
   display: flex;
   flex-wrap: wrap;

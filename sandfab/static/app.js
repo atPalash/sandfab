@@ -475,8 +475,25 @@
 
   // Strip mouse-tracking mode changes, including combined modes such as
   // ?1000;1006h, so wheel events scroll xterm instead of entering the PTY.
+  // Historical log terminals only: live terminals (interactive shells and
+  // live job terminals) pass these sequences through untouched, so an
+  // application that requests mouse tracking there (e.g. Copilot
+  // interactive in a pipeline job) owns wheel/click events.
   const MOUSE_TRACKING_RE =
     /\x1b\[\?(?:1000|1002|1003|1006|1015)(?:;(?:1000|1002|1003|1006|1015))*[hl]/g;
+
+  // VS Code-style hand-over: while an application owns the terminal
+  // (alternate buffer, e.g. Copilot interactive), hide the viewport
+  // scrollbar so it cannot steal wheel input from the application.
+  // The scrollbar returns with the normal buffer.
+  function watchTerminalAppControl(host, term) {
+    const sync = () => {
+      host.classList.toggle(
+        "xterm-app-control", term.buffer.active.type === "alternate");
+    };
+    sync();
+    term.buffer.onBufferChange(sync);
+  }
 
   function getAllXtermText(term) {
     const buf = term.buffer.active;
@@ -505,6 +522,7 @@
     if (fitAddon) term.loadAddon(fitAddon);
     term.open(host);
     if (fitAddon) fitAddon.fit();
+    watchTerminalAppControl(host, term);
 
     state.term.xterm = term;
     state.term.fitAddon = fitAddon;
@@ -548,10 +566,7 @@
       ws.send(JSON.stringify({ type: "resize", rows: term.rows, cols: term.cols }));
     };
     ws.onmessage = (ev) => {
-      const cleaned = typeof ev.data === "string"
-        ? ev.data.replace(MOUSE_TRACKING_RE, "")
-        : ev.data;
-      term.write(cleaned);
+      term.write(ev.data);
       if (state.term.autoScroll) term.scrollToBottom();
     };
     term.onData((data) => {
@@ -1419,6 +1434,7 @@
     if (fitAddon) term.loadAddon(fitAddon);
     term.open(host);
     if (fitAddon) fitAddon.fit();
+    watchTerminalAppControl(host, term);
 
     state.shells.xterm = term;
     state.shells.fitAddon = fitAddon;
@@ -1475,7 +1491,7 @@
     ws.onmessage = (ev) => {
       if (state.shells.ws !== ws) return;
       if (typeof ev.data === "string") {
-        term.write(ev.data.replace(MOUSE_TRACKING_RE, ""));
+        term.write(ev.data);
       }
     };
     ws.onclose = async () => {
