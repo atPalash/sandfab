@@ -24,8 +24,10 @@
 #
 # Filesystem: the container root is writable so jobs can `sudo` and install
 # packages; those changes persist for the life of this long-lived container and
-# reset on the next build/up. The only PERSISTENT store is the named volume
-# sandfab-work mounted at /home/sandfab/work (the engine's HOME). The host is
+# reset on the next build/up. PERSISTENT stores are the named volumes:
+# sandfab-work at /home/sandfab/work (the engine's HOME), the AI CLI login
+# volumes, sandfab-config, and sandfab-tools at ~/.local (user tools installed
+# by fuw.py; `reset` keeps it). The host is
 # protected by rootless podman + --userns=keep-id, not by a read-only rootfs:
 # no read-write host bind mounts are added, so the container cannot write host
 # files.
@@ -61,6 +63,7 @@ up() {
         -v sandfab-claude:/home/sandfab/.claude \
         -v sandfab-kiro:/home/sandfab/.kiro \
         -v sandfab-config:/home/sandfab/.config \
+        -v sandfab-tools:/home/sandfab/.local \
         -e HOME=/home/sandfab \
         -e SANDFAB_WORK_ROOT=/home/sandfab/work \
         -e SANDFAB_PORT=8000 \

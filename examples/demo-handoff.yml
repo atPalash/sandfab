@@ -1,4 +1,6 @@
 # Stage handoff tour: terminal commands, a bash script, Python, and AI clients.
+# Prerequisite: run `fuw.py` first and install + log in to Claude Code and
+# Copilot (tools are no longer baked into the image).
 #
 # Every job is a plain terminal job. Handoff is automatic (intents/handoff.md):
 #   - inputs: the previous stage's results, in inputs/<stage>/<job>.md and

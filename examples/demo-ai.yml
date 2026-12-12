@@ -1,6 +1,8 @@
 # Interactive Copilot session, followed by Claude and Kiro reviews.
-# Authenticate inside the container first (dashboard Terminals, or
-# ./sandfab.sh shell): `copilot`, `kiro-cli login`, `claude`.
+# Prerequisite: tools are not baked into the image. Run `fuw.py` first
+# (dashboard Terminals, or ./sandfab.sh shell) and install + log in to
+# Copilot, Claude Code, and Kiro, plus the Caveman skill pack. A job whose
+# tool is missing fails naming the tool; rerun `fuw.py` to install it.
 #
 # Handoff is automatic (intents/handoff.md): every job receives the previous
 # stage's results in inputs/ (combined in $INPUT_FILE) plus an AGENTS.md brief,

@@ -7,21 +7,27 @@ does not handle credentials; the user authenticates once in a terminal.
 
 ## 1. Scope
 
-- The container image provides `git`, `glab` (GitLab) and `gh` (GitHub).
+- The container image provides `git` only. `glab` (GitLab) and `gh`
+  (GitHub) are user tools installed by the first-use wizard (`fuw.py`)
+  into `~/.local` (the `sandfab-tools` volume), along with the git
+  credential helpers below.
 - Authentication is a **one-time manual step** per container, done from
-  `./sandfab.sh shell`. Pipelines contain no credentials.
+  `./sandfab.sh shell` (or the dashboard Terminal via `fuw.py`).
+  Pipelines contain no credentials.
 - No SSH: the image has no `ssh` client, and no host socket is mounted. This
   keeps the "no host bind mounts" boundary of `terminal.md` §4 intact.
 
-## 2. Image configuration (non-secret, baked in)
+## 2. Wizard configuration (non-secret, installed by `fuw.py`)
 
-- `glab` and `gh` are installed from pinned release packages
-  (`GLAB_VERSION`, `GH_VERSION` build args).
-- System-wide git credential helpers:
+- `glab` and `gh` are installed user-locally from pinned release tarballs
+  (`GLAB_VERSION`, `GH_VERSION` constants in `fuw.py`) into `~/.local`.
+- The wizard adds the matching user-level git credential helper when the
+  CLI is installed (and reapplies it on reruns while the CLI is present):
   - `glab auth git-credential` for any host — silent for hosts with no login;
   - `gh auth git-credential` for `https://github.com`.
-- `glab` global `git_protocol` defaults to `https`. (`gh` already defaults to
-  `https`.)
+- The wizard defaults `glab` global `git_protocol` to `https`. (`gh` already
+  defaults to `https`.) Plain git with neither CLI installed keeps clean
+  unauthenticated behaviour.
 
 ## 3. User setup (once, after each container rebuild)
 
@@ -63,8 +69,10 @@ does not handle credentials; the user authenticates once in a terminal.
 
 ## 6. Limits and residual risk
 
-- Logins live in `~/.config/glab-cli` and `~/.config/gh`, which are **not** on
-  the persistent volume; repeat the login after a rebuild.
+- Logins live in `~/.config/glab-cli` and `~/.config/gh`, on the persistent
+  `sandfab-config` volume, so they survive rebuilds and `reset`. The CLIs
+  themselves live in `~/.local` (`sandfab-tools`); after a rebuild that
+  loses image-layer binaries, rerun `fuw.py` to reinstall them.
 - There is no isolation between jobs (`terminal.md` §4): any job can use the
   stored token. Raw `console.log` is not redacted (`handoff.md`), so jobs
   must never print a token.

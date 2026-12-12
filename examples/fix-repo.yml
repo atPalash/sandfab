@@ -2,7 +2,9 @@
 # and the merge request, plain git over HTTPS for the working copy.
 #
 # Setup (once, from ./sandfab.sh shell; keep the repo on the persistent volume).
-# The image already makes git use glab's login over HTTPS, so only authenticate:
+# Prerequisite: `glab`, `gh`, and Copilot are no longer baked into the image.
+# Run `fuw.py` and install + log in to GitLab, GitHub CLI, and Copilot; the
+# wizard also makes git use glab's login over HTTPS.
 #   glab auth login --hostname <host> --git-protocol https --token <token>   # api scope
 #   git clone https://<host>/group/repo.git ~/work/dev/sandfab
 # Raw console.log is not redacted: never echo the token.

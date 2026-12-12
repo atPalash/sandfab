@@ -42,25 +42,37 @@ fuw.py
 
 ## Tool setup
 
-Run the wizard in the dashboard's **Terminals** view. Answer `y` only for the
-tools you need. For Copilot, the wizard uses the OAuth device-code flow, which
-works inside the container without a localhost browser callback. After
-authentication, it finishes the selected tool setup:
+User tools (Copilot CLI, Claude Code, Kiro CLI, `gh`, `glab`, the Caveman
+and Matt Pocock skill packs) are not baked into the image. Run the wizard
+in the dashboard's **Terminals** view and answer `y` only for the tools you
+need: it installs each selected tool user-locally into `~/.local` (the
+persistent `sandfab-tools` volume, no `sudo`), then runs its login prompt.
+Skill packs install only for clients you have installed. For Copilot, the
+wizard uses the OAuth device-code flow, which works inside the container
+without a localhost browser callback:
 
 ```bash
 fuw.py
 ```
 
-Press Enter to skip any tool or MCP configuration. For Copilot, enter the
-one-time code shown in the terminal at `https://github.com/login/device`.
-Close the terminal when finished. Copilot,
-Kiro, Claude, GitLab, and GitHub credentials are stored in persistent named
-volumes, so container restarts and image rebuilds do not require login again.
-`reset` removes pipeline data but does not remove these tool credentials.
+Press Enter to skip any tool. For Copilot, enter the one-time code shown in
+the terminal at `https://github.com/login/device`. Close the terminal when
+finished. Copilot, Kiro, Claude, GitLab, and GitHub credentials are stored
+in persistent named volumes, so container restarts and image rebuilds do
+not require login again. `reset` removes pipeline data but keeps both the
+credentials and the installed tools (`sandfab-tools`); delete that volume
+manually (`podman volume rm sandfab-tools`) to wipe tools.
+
+Rerunning the wizard adds missing tools, skips installed ones, and never
+overwrites your edits to installed skill/config files. An existing
+deployment upgrading to an image built without baked-in tools: after a
+rebuild, rerun `fuw.py` to reinstall the tools you need — logins in the
+`.copilot`/`.claude`/`.kiro`/`.config` volumes survive.
 
 The wizard runs the corresponding login commands interactively. If a
 troubleshooting or provider-specific flow requires it, commands can also be
-run manually in the terminal.
+run manually in the terminal. A job that needs a tool you have not
+installed fails with that tool's name; install it by rerunning `fuw.py`.
 
 Git jobs use HTTPS. Keep environment values and tokens in the persistent `.config` environment file, then source that file from the dashboard terminal before running a pipeline. Do not put tokens in pipeline YAML or scripts.
 

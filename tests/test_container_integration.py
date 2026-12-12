@@ -129,15 +129,25 @@ class ContainerIntegrationTest(unittest.TestCase):
         return result[0] == pid
 
     def test_pipeline_commands_and_interactive_detach(self):
-        skill_paths = self._exec(
+        # User tools are installed by fuw.py at first use, not baked into
+        # the image: a fresh image has none of them.
+        absent = self._exec(
             "sh", "-c",
-            "test -d \"$HOME/.copilot/caveman\" && "
-            "test -f \"$HOME/.kiro/skills/caveman/SKILL.md\" && "
-            "test -f \"$HOME/.claude/skills/caveman/SKILL.md\" && echo available",
+            "for tool in copilot claude kiro-cli gh glab; do "
+            "! command -v \"$tool\" >/dev/null 2>&1 || exit 1; "
+            "done && "
+            "test ! -e \"$HOME/.copilot/caveman\" && "
+            "test ! -e \"$HOME/.kiro/skills/caveman\" && "
+            "test ! -e \"$HOME/.claude/skills/caveman\" && "
+            "test ! -e \"$HOME/.claude/plugins/cache/caveman\" && "
+            "command -v node >/dev/null 2>&1 && "
+            "test -z \"$(git config --system --get-all "
+            "credential.helper 2>/dev/null)\" && "
+            "test -z \"$(git config --system --get-all "
+            "credential.https://github.com.helper 2>/dev/null)\" && "
+            "echo absent",
         )
-        self.assertIn("available", skill_paths.stdout)
-        claude = self._exec("sh", "-c", "command -v claude")
-        self.assertTrue(claude.stdout.strip(), claude.stderr)
+        self.assertIn("absent", absent.stdout)
 
         self._write_pipeline("demo", ["echo container-ok"])
 

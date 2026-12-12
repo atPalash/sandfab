@@ -2,7 +2,8 @@
 #
 # Mirrors ./sandfab.sh: one long-lived, keep-alive container with a writable
 # root (so jobs can sudo + install packages), persistent AI CLI login volumes,
-# and the sandfab-work named volume at /home/sandfab/work. Host safety comes from
+# the sandfab-tools volume at ~/.local (user tools installed by fuw.py), and
+# the sandfab-work named volume at /home/sandfab/work. Host safety comes from
 # rootless Podman + keep-id userns and the absence of read-write host mounts.
 #
 # There is no web server in this MVP — the pipeline view is rendered in the
@@ -43,6 +44,8 @@ services:
       - sandfab-claude:/home/sandfab/.claude
       - sandfab-kiro:/home/sandfab/.kiro
       - sandfab-config:/home/sandfab/.config
+      # User tools installed by the first-use wizard (fuw.py); not baked in.
+      - sandfab-tools:/home/sandfab/.local
       # Optional: expose the repo's example pipelines read-only at startup.
       # - ./examples:/home/sandfab/work/definitions:ro
 
@@ -74,3 +77,5 @@ volumes:
     name: sandfab-kiro
   sandfab-config:
     name: sandfab-config
+  sandfab-tools:
+    name: sandfab-tools
