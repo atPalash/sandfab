@@ -572,6 +572,15 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Sandfab Dashboard", lifespan=lifespan)
     app.state.shells = shells
 
+    @app.middleware("http")
+    async def _static_revalidate(request: Request, call_next):
+        # Static JS/CSS must revalidate (etag) so a rebuilt image reaches
+        # already-open tabs on reload instead of stale cached assets.
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     if _STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
