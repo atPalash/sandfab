@@ -33,6 +33,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime
+from pathlib import Path
 
 EXIT_NO_ISSUES = 130
 
@@ -256,6 +257,20 @@ def ai_commit_message(diff_stat: str, diff: str, issues) -> str:
     return "\n\n".join(part for part in (subject, body) if part)
 
 
+def tool_exclude_pathspec(repo_dir):
+    """Pathspec excluding this script's own directory from `git add`,
+    so an untracked tools/ copy is never swept into a pipeline commit.
+    None when the script lives outside the repo."""
+    root = Path(repo_dir or ".").resolve()
+    try:
+        rel = Path(__file__).resolve().parent.relative_to(root)
+    except ValueError:
+        return None
+    if str(rel) == ".":
+        return None
+    return f":(exclude){rel.as_posix()}/"
+
+
 def cmd_commit(args) -> int:
     issues = []
     if args.issues_file:
@@ -263,7 +278,11 @@ def cmd_commit(args) -> int:
             issues = load_issues(args.issues_file)
         except (OSError, ValueError):
             issues = []
-    run(["git", "add", "-A"], cwd=args.repo_dir)
+    add_cmd = ["git", "add", "-A"]
+    exclude = tool_exclude_pathspec(args.repo_dir)
+    if exclude:
+        add_cmd += ["--", ".", exclude]
+    run(add_cmd, cwd=args.repo_dir)
     diff_check = subprocess.run(
         ["git", "diff", "--cached", "--quiet"], cwd=args.repo_dir)
     if diff_check.returncode == 0:
