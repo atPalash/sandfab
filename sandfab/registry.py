@@ -14,6 +14,10 @@ definitions: dict[str, PipelineDef] = {}
 # runner.py) to avoid an import cycle.
 runs: dict[str, object] = {}
 
+# Number of scheduled attempts since the last manual run.  The web layer
+# persists this alongside the definition because the scheduler is in-process.
+scheduled_attempts: dict[str, int] = {}
+
 
 def register_definition(definition: PipelineDef) -> None:
     if definition.name in definitions:

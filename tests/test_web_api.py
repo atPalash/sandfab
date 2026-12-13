@@ -24,13 +24,11 @@ def _sample_pipeline(name: str = "api-service", script: list[str] | None = None)
                 "name": "compile",
                 "stage": "build",
                 "script": script or ["echo built > out.txt", "echo build-ok"],
-                "output": "out.txt",
             },
             {
                 "name": "unit",
                 "stage": "test",
-                "script": ["echo prev=$PREV", "echo test-ok"],
-                "output": None,
+                "script": ['cat "$INPUT_FILE"', "echo test-ok"],
             },
         ],
         "secrets": ["API_TOKEN"],
@@ -163,6 +161,243 @@ class WebApiTest(unittest.TestCase):
         }
         self.assertEqual(self.client.post("/api/pipelines", json=empty_stage).status_code, 422)
 
+    # -- pipeline.yml YAML modal: validate ---------------------------------
+
+    def test_yaml_validate_returns_normalized_definition(self):
+        text = (
+            "name: pasted-pipe\n"
+            "stages: [build, test]\n"
+            "jobs:\n"
+            "  - name: compile\n"
+            "    stage: build\n"
+            "    script: |\n"
+            "      echo built\n"
+            "  - name: unit\n"
+            "    stage: test\n"
+            "    script: [echo tested]\n"
+            "    inputs: [build/compile]\n"
+            "secrets: [API_TOKEN]\n"
+            "timeout: 90\n"
+        )
+        resp = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertEqual(body["name"], "pasted-pipe")
+        self.assertEqual(body["stages"], ["build", "test"])
+        self.assertEqual(body["jobs"][0]["script"], ["echo built\n"])
+        self.assertIsNone(body["jobs"][0]["inputs"])
+        self.assertEqual(body["jobs"][1]["inputs"], ["build/compile"])
+        self.assertEqual(body["secrets"], ["API_TOKEN"])
+        self.assertEqual(body["timeout"], 90)
+        self.assertIsNone(body["schedule"])
+        # Validate persists nothing.
+        self.assertEqual(self.client.get("/api/pipelines").json()["pipelines"], [])
+
+    def test_yaml_validate_rejects_six_jobs_in_stage(self):
+        jobs = "\n".join(
+            f"  - name: j{i}\n    stage: build\n    script: ['true']" for i in range(6)
+        )
+        text = f"name: overloaded\nstages: [build]\njobs:\n{jobs}\n"
+        resp = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(resp.status_code, 422, resp.text)
+        self.assertIn("stage 'build' has 6 jobs", resp.json()["detail"])
+        self.assertEqual(self.client.get("/api/pipelines").json()["pipelines"], [])
+
+    def test_yaml_validate_rejects_invalid_definitions(self):
+        valid_job = "  - name: j1\n    stage: build\n    script: ['true']\n"
+        cases = {
+            "blank": ("", "must be a mapping"),
+            "non-mapping": ("- just\n- a\n- list\n", "must be a mapping"),
+            "syntax": ("name: [unclosed\n", "invalid YAML"),
+            "duplicate key": (
+                "name: dup\nname: dup2\nstages: [build]\njobs:\n" + valid_job,
+                "duplicate key 'name'",
+            ),
+            "unknown job key": (
+                "name: badjob\nstages: [build]\njobs:\n"
+                "  - name: j1\n    stage: build\n    script: ['true']\n    output: x.txt\n",
+                "invalid pipeline definition",
+            ),
+            "duplicate stage": (
+                "name: dupstage\nstages: [build, build]\njobs:\n" + valid_job,
+                "duplicate stage 'build'",
+            ),
+            "later-stage input": (
+                "name: later\nstages: [build, test]\njobs:\n"
+                "  - name: j1\n    stage: build\n    script: ['true']\n"
+                "    inputs: [test/j2]\n"
+                "  - name: j2\n    stage: test\n    script: ['true']\n",
+                "must come from an earlier stage",
+            ),
+            "unknown input job": (
+                "name: unknownin\nstages: [build, test]\njobs:\n"
+                "  - name: j1\n    stage: build\n    script: ['true']\n"
+                "  - name: j2\n    stage: test\n    script: ['true']\n"
+                "    inputs: [build/nope]\n",
+                "references unknown job",
+            ),
+            "bad cron": (
+                "name: badcron\nstages: [build]\njobs:\n" + valid_job
+                + "schedule: {cron: 'not cron', enabled: true}\n",
+                "invalid schedule cron",
+            ),
+            "empty script": (
+                "name: emptyscript\nstages: [build]\njobs:\n"
+                "  - name: j1\n    stage: build\n    script: []\n",
+                "script must not be empty",
+            ),
+            "blank name": (
+                "name: ''\nstages: [build]\njobs:\n" + valid_job,
+                "invalid pipeline name ''",
+            ),
+            "invalid secret name": (
+                "name: badsecret\nstages: [build]\njobs:\n" + valid_job
+                + "secrets: ['1BAD']\n",
+                "invalid secret name '1BAD'",
+            ),
+            "timeout below one second": (
+                "name: badtimeout\nstages: [build]\njobs:\n" + valid_job
+                + "timeout: 0\n",
+                "timeout must be at least 1 second",
+            ),
+            "blank script lines": (
+                "name: blankscript\nstages: [build]\njobs:\n"
+                "  - name: j1\n    stage: build\n    script: ['   ']\n",
+                "script is blank",
+            ),
+        }
+        for label, (text, needle) in cases.items():
+            with self.subTest(label=label):
+                resp = self.client.post(
+                    "/api/pipeline-yaml/validate", json={"yaml": text}
+                )
+                self.assertEqual(resp.status_code, 422, resp.text)
+                detail = resp.json()["detail"]
+                self.assertIsInstance(detail, str)
+                self.assertIn(needle, detail)
+        self.assertEqual(self.client.get("/api/pipelines").json()["pipelines"], [])
+
+    def test_yaml_validate_absent_optionals_are_null_or_empty(self):
+        text = (
+            "name: bare\nstages: [build]\njobs:\n"
+            "  - name: j1\n    stage: build\n    script: ['true']\n"
+        )
+        resp = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertIsNone(body["jobs"][0]["inputs"])
+        self.assertEqual(body["secrets"], [])
+        self.assertIsNone(body["timeout"])
+        self.assertIsNone(body["schedule"])
+
+    def test_yaml_validate_ignores_unknown_top_level_keys(self):
+        # Loader parity (Q14): unknown top-level keys ignored in v1.
+        text = (
+            "name: stray\nstages: [build]\noutputs: [x.txt]\njobs:\n"
+            "  - name: j1\n    stage: build\n    script: ['true']\n"
+        )
+        resp = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["name"], "stray")
+
+    def test_yaml_generate_returns_canonical_yaml_and_persists_nothing(self):
+        import yaml as _yaml
+
+        payload = {
+            "name": "gen-pipe",
+            "stages": ["build", "test"],
+            "jobs": [
+                {"name": "compile", "stage": "build", "script": ["echo a: b", "echo 'q'"]},
+                {"name": "unit", "stage": "test", "script": ["echo tested"], "inputs": []},
+            ],
+            "secrets": ["API_TOKEN"],
+            "timeout": 120,
+            "schedule": {"cron": "30 8 * * *", "enabled": True},
+        }
+        resp = self.client.post("/api/pipeline-yaml/generate", json=payload)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        text = resp.json()["yaml"]
+        parsed = _yaml.safe_load(text)
+        self.assertEqual(
+            list(parsed.keys()),
+            ["name", "stages", "jobs", "secrets", "timeout", "schedule"],
+        )
+        self.assertEqual(parsed["name"], "gen-pipe")
+        self.assertEqual(
+            parsed["jobs"][0],
+            {"name": "compile", "stage": "build", "script": ["echo a: b", "echo 'q'"]},
+        )
+        # inputs: [] kept, inputs: null omitted by canonical dump.
+        self.assertEqual(parsed["jobs"][1]["inputs"], [])
+        self.assertEqual(parsed["secrets"], ["API_TOKEN"])
+        self.assertEqual(parsed["timeout"], 120)
+        self.assertEqual(parsed["schedule"], {"cron": "30 8 * * *", "enabled": True})
+        # Generated YAML must itself validate.
+        checked = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(checked.status_code, 200, checked.text)
+        # Persists nothing.
+        self.assertEqual(self.client.get("/api/pipelines").json()["pipelines"], [])
+        self.assertFalse((config.DEFINITIONS_ROOT / "gen-pipe.yml").exists())
+
+    def test_yaml_generate_omits_unset_optionals_and_renders_blank_name(self):
+        import yaml as _yaml
+
+        # Create-view default state (Q13): blank name still renders as YAML.
+        payload = {
+            "name": "",
+            "stages": ["build"],
+            "jobs": [
+                {"name": "compile", "stage": "build", "script": ['echo "hello from sandfab"']}
+            ],
+            "secrets": [],
+            "timeout": 3600,
+            "schedule": {"cron": "0 9 * * *", "enabled": False},
+        }
+        resp = self.client.post("/api/pipeline-yaml/generate", json=payload)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        parsed = _yaml.safe_load(resp.json()["yaml"])
+        self.assertEqual(parsed["name"], "")
+        self.assertEqual(list(parsed.keys()), ["name", "stages", "jobs", "timeout", "schedule"])
+        self.assertNotIn("secrets", parsed)
+
+        # Unset timeout/schedule and null inputs are omitted from the dump.
+        bare = {
+            "name": "bare-gen",
+            "stages": ["build"],
+            "jobs": [{"name": "j1", "stage": "build", "script": ["true"], "inputs": None}],
+            "secrets": [],
+            "timeout": None,
+            "schedule": None,
+        }
+        resp = self.client.post("/api/pipeline-yaml/generate", json=bare)
+        self.assertEqual(resp.status_code, 200, resp.text)
+        parsed = _yaml.safe_load(resp.json()["yaml"])
+        self.assertEqual(list(parsed.keys()), ["name", "stages", "jobs"])
+        self.assertNotIn("inputs", parsed["jobs"][0])
+
+    def test_yaml_apply_then_save_rewrites_canonically(self):
+        # Backend half of Apply+Save: a string/block script saved through the
+        # existing create path is stored as a list; inputs null is omitted
+        # from the stored file while [] is kept.
+        import yaml as _yaml
+
+        text = (
+            "name: roundtrip\nstages: [build, test]\njobs:\n"
+            "  - name: compile\n    stage: build\n    script: |\n      echo built\n"
+            "  - name: unit\n    stage: test\n    script: [echo tested]\n    inputs: []\n"
+        )
+        checked = self.client.post("/api/pipeline-yaml/validate", json={"yaml": text})
+        self.assertEqual(checked.status_code, 200, checked.text)
+        created = self.client.post("/api/pipelines", json=checked.json())
+        self.assertEqual(created.status_code, 201, created.text)
+        stored = _yaml.safe_load(
+            (config.DEFINITIONS_ROOT / "roundtrip.yml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(list(stored.keys()), ["name", "stages", "jobs"])
+        self.assertEqual(stored["jobs"][0]["script"], ["echo built\n"])
+        self.assertNotIn("inputs", stored["jobs"][0])
+        self.assertEqual(stored["jobs"][1]["inputs"], [])
+
     # -- #3 & #4: Get & Update (PUT) ---------------------------------------
 
     def test_get_and_put_pipeline(self):
@@ -292,6 +527,147 @@ class WebApiTest(unittest.TestCase):
         self.assertEqual(rerun.status_code, 200)
         _poll_until(is_success, timeout=10.0)
 
+    def test_resume_from_stage_preserves_earlier_outputs(self):
+        marker = config.WORK_ROOT / "allow-verify"
+        pipeline = {
+            "name": "partial-resume",
+            "stages": ["prepare", "compile", "verify", "package", "deploy"],
+            "jobs": [
+                {
+                    "name": "job",
+                    "stage": "prepare",
+                    "script": [
+                        f"echo run >> {config.WORK_ROOT / 'prepare-runs'}",
+                        "echo prepared > artifact.txt",
+                    ],
+                },
+                {
+                    "name": "job",
+                    "stage": "compile",
+                    "script": [
+                        f"echo run >> {config.WORK_ROOT / 'compile-runs'}",
+                        "echo compiled > artifact.txt",
+                    ],
+                },
+                {
+                    "name": "job",
+                    "stage": "verify",
+                    "script": [f'test -f "{marker}"'],
+                },
+                {"name": "job", "stage": "package", "script": ["echo packaged"]},
+                {"name": "job", "stage": "deploy", "script": ["echo deployed"]},
+            ],
+            "secrets": [],
+        }
+        self.client.post("/api/pipelines", json=pipeline)
+
+        missing_output = self.client.post(
+            "/api/pipelines/partial-resume/run",
+            json={"from_stage": "verify", "confirm": True},
+        )
+        self.assertEqual(missing_output.status_code, 409)
+
+        self.assertEqual(self.client.post("/api/pipelines/partial-resume/run").status_code, 200)
+        _poll_until(
+            lambda: self.client.get("/api/pipelines/partial-resume").json()["status"] == "FAILED"
+        )
+
+        prepare_output = config.PIPELINE_ROOT / "partial-resume" / "prepare" / "job" / "artifact.txt"
+        compile_output = config.PIPELINE_ROOT / "partial-resume" / "compile" / "job" / "artifact.txt"
+        self.assertEqual(prepare_output.read_text().strip(), "prepared")
+        self.assertEqual(compile_output.read_text().strip(), "compiled")
+
+        needs_confirm = self.client.post(
+            "/api/pipelines/partial-resume/run", json={"from_stage": "verify"}
+        )
+        self.assertEqual(needs_confirm.status_code, 409)
+        self.assertTrue(needs_confirm.json()["needs_confirm"])
+
+        marker.touch()
+        resumed = self.client.post(
+            "/api/pipelines/partial-resume/run",
+            json={"from_stage": "verify", "confirm": True},
+        )
+        self.assertEqual(resumed.status_code, 200)
+        _poll_until(
+            lambda: self.client.get("/api/pipelines/partial-resume").json()["status"] == "SUCCESS"
+        )
+
+        self.assertEqual(prepare_output.read_text().strip(), "prepared")
+        self.assertEqual(compile_output.read_text().strip(), "compiled")
+        self.assertEqual((config.WORK_ROOT / "prepare-runs").read_text().splitlines(), ["run"])
+        self.assertEqual((config.WORK_ROOT / "compile-runs").read_text().splitlines(), ["run"])
+
+        # Reused jobs keep SUCCESS and carry a reused flag; rerun jobs do not.
+        listing = self.client.get("/api/pipelines?q=partial-resume").json()["pipelines"]
+        stages = {s["name"]: s["jobs"][0] for s in listing[0]["stages"]}
+        self.assertEqual(stages["prepare"]["status"], "SUCCESS")
+        self.assertTrue(stages["prepare"]["reused"])
+        self.assertTrue(stages["compile"]["reused"])
+        self.assertFalse(stages["verify"]["reused"])
+
+    def test_from_stage_refused_when_earlier_job_failed(self):
+        pipeline = {
+            "name": "failed-earlier",
+            "stages": ["build", "test", "deploy"],
+            "jobs": [
+                {"name": "compile", "stage": "build", "script": ["echo ok"]},
+                {"name": "unit", "stage": "test", "script": ["exit 1"]},
+                {"name": "ship", "stage": "deploy", "script": ["echo shipped"]},
+            ],
+        }
+        self.client.post("/api/pipelines", json=pipeline)
+        self.client.post("/api/pipelines/failed-earlier/run")
+        _poll_until(
+            lambda: self.client.get("/api/pipelines/failed-earlier").json()["status"] == "FAILED"
+        )
+        # The test stage folder exists, but its job failed: nothing to reuse.
+        self.assertTrue((config.PIPELINE_ROOT / "failed-earlier" / "test").is_dir())
+
+        refused = self.client.post(
+            "/api/pipelines/failed-earlier/run",
+            json={"from_stage": "deploy", "confirm": True},
+        )
+        self.assertEqual(refused.status_code, 409)
+        self.assertIn("test", refused.json()["detail"])
+
+    def test_inputs_round_trip_and_output_rejected(self):
+        pipeline = _sample_pipeline("with-inputs")
+        pipeline["jobs"][1]["inputs"] = ["build/compile"]
+        self.assertEqual(self.client.post("/api/pipelines", json=pipeline).status_code, 201)
+        jobs = self.client.get("/api/pipelines/with-inputs").json()["jobs"]
+        self.assertIsNone(jobs[0]["inputs"])
+        self.assertEqual(jobs[1]["inputs"], ["build/compile"])
+
+        legacy = _sample_pipeline("legacy-output")
+        legacy["jobs"][0]["output"] = "out.txt"
+        self.assertEqual(self.client.post("/api/pipelines", json=legacy).status_code, 422)
+
+    def test_result_endpoint_returns_redacted_result(self):
+        pipeline = _sample_pipeline(
+            "result-api", script=["echo key=$API_TOKEN", "echo plain-line"]
+        )
+        with patch.dict(os.environ, {"API_TOKEN": "supersecret42"}):
+            self.client.post("/api/pipelines", json=pipeline)
+            self.client.post("/api/pipelines/result-api/run")
+            _poll_until(
+                lambda: self.client.get("/api/pipelines/result-api").json()["status"]
+                == "SUCCESS"
+            )
+            res = self.client.get("/api/pipelines/result-api/stages/build/jobs/compile/result")
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertIn("plain-line", body["content"])
+        self.assertNotIn("supersecret42", body["content"])
+        self.assertEqual(body["warnings"], [])
+        # The raw file on disk is untouched.
+        raw = config.PIPELINE_ROOT / "result-api" / "build" / "compile" / "result.md"
+        self.assertIn("supersecret42", raw.read_text())
+
+        missing = self.client.get("/api/pipelines/result-api/stages/build/jobs/nope/result")
+        self.assertEqual(missing.status_code, 404)
+
     def test_logs_strip_ansi_escape_sequences(self):
         log_dir = config.CONTROL_ROOT / "ansi-pipe" / "implement" / "code"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -346,7 +722,7 @@ class WebApiTest(unittest.TestCase):
             "CANCELLED",
         )
 
-    def test_resume_timedout_run(self):
+    def test_timeout_terminates_running_job(self):
         pipe = {
             "name": "resumable",
             "stages": ["run"],
@@ -361,17 +737,16 @@ class WebApiTest(unittest.TestCase):
         with patch.object(config, "TIMEOUT_SECONDS", 1):
             self.assertEqual(self.client.post("/api/pipelines/resumable/run").status_code, 200)
             _poll_until(
-                lambda: self.client.get("/api/pipelines/resumable").json()["status"] == "TIMEDOUT",
+                lambda: (
+                    self.client.get("/api/pipelines/resumable").json()["status"] == "TIMEDOUT"
+                    and registry.runs["resumable"].stages[0].jobs[0].pty.exit_code is not None
+                ),
                 timeout=5.0,
             )
 
-        with patch.object(config, "TIMEOUT_SECONDS", 30):
-            res = self.client.post("/api/pipelines/resumable/resume")
-            self.assertEqual(res.status_code, 200)
-            _poll_until(
-                lambda: self.client.get("/api/pipelines/resumable").json()["status"] == "SUCCESS",
-                timeout=10.0,
-            )
+        job = registry.runs["resumable"].stages[0].jobs[0]
+        self.assertEqual(job.status.value, "TIMEDOUT")
+        self.assertNotEqual(job.pty.exit_code, 0)
 
     # -- #11: WebSocket Terminal (live PTY + stdin + resize) ---------------
 

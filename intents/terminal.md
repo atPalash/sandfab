@@ -74,8 +74,8 @@ terminal** (no web UI / browser in this MVP — that is deferred to a later MVP)
   ```
 
 - A job's `cwd` is its own directory. The engine does **not** auto-copy job
-  files between jobs; it does pass earlier stages' cleaned, redacted terminal
-  logs as context (`$CONTEXT`, `$CONTEXT_DIR`, `$PREV`) — see `context.md`.
+  files between jobs; it does hand each job's `result.md` to the next stage as
+  redacted inputs, with an `AGENTS.md` brief — see `handoff.md`.
 - Jobs read earlier jobs' output **by path**, across the shared
   `…/pipeline/<pipeline>/` tree. The tree itself is the shared state that lets
   one stage pass information to the next.
@@ -189,11 +189,12 @@ How the Python package (`sandfab/`) fits together:
 - **`registry.py`** — in-memory `definitions` / `runs` plus the `rerun_decision`.
 - **`pty_session.py`** — one job's `bash -e` under a real PTY: output tee to
   `console.log`, subscriber fan-out, input/resize/signals, and `_job_env`
-  (HOME, PATH, `PREV`, `CONTEXT`, `CONTEXT_DIR`).
-- **`context.py`** — cleans, redacts and snapshots earlier stages' logs (see
-  `context.md`).
+  (HOME, PATH, plus the handoff variables `RESULT`, `INPUTS_DIR`,
+  `INPUT_FILE`, `SANDFAB_JOB_DIR`).
+- **`context.py`** — stage handoff: job inputs, the `AGENTS.md` brief, and
+  `result.md` finalization (see `handoff.md`).
 - **`runner.py`** — asyncio orchestration: run state, stage sequencing, parallel
-  jobs, skip propagation, timeout freeze/resume, passing stage context (`context.py`),
+  jobs, skip propagation, timeout freeze/resume, stage handoff (`context.py`),
   and `--from-stage` (`start_run(start_index)` / `mark_prior_stages_complete`).
 - **`tui.py`** — terminal dashboard and job attach (forwards keystrokes + resize,
   detach with Ctrl-A then d); `run_pipeline` dispatches to interactive or plain.

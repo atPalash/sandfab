@@ -53,9 +53,12 @@ does not handle credentials; the user authenticates once in a terminal.
   directory, which selects the project from its git remote.
 - Jobs receive a minimal environment, so credentials must come from the CLIs'
   stored logins, not from host environment variables.
-- Stage-to-stage data still flows through `context.md` (`$CONTEXT`,
-  `$CONTEXT_DIR`, `$PREV`). The repository itself is shared by path, so edits
-  made in one stage are already on disk for the next.
+- Stage-to-stage data flows through the stage handoff (`handoff.md`: each
+  job's `result.md` becomes the next stage's inputs). AI clients run in the job
+  directory, where their brief and inputs are, and get the repository with
+  `--add-dir`; nothing is written into the repository.
+  The repository itself is shared by path, so edits made in one stage are
+  already on disk for the next.
 - Example: `examples/fix-repo.yml` (analyze → fix → verify → merge request).
 
 ## 6. Limits and residual risk
@@ -63,7 +66,7 @@ does not handle credentials; the user authenticates once in a terminal.
 - Logins live in `~/.config/glab-cli` and `~/.config/gh`, which are **not** on
   the persistent volume; repeat the login after a rebuild.
 - There is no isolation between jobs (`terminal.md` §4): any job can use the
-  stored token. Raw `console.log` is not redacted (`context.md` §6), so jobs
+  stored token. Raw `console.log` is not redacted (`handoff.md`), so jobs
   must never print a token.
 - Parallel jobs editing one repository can conflict; use one editing job per
   stage and a dedicated branch.

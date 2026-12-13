@@ -2,3 +2,4 @@ pyyaml
 pydantic
 fastapi
 uvicorn[standard]
+croniter

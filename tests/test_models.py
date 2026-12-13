@@ -55,26 +55,25 @@ class PipelineValidationTest(unittest.TestCase):
             definition = load_pipeline_yaml(path)
             self.assertEqual(definition.name, "demo")
 
-    def test_output_and_secrets_validated(self):
-        for bad_output in ("../x", "/etc/passwd", ""):
-            data = _valid_def()
-            data["jobs"][0]["output"] = bad_output
-            with tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaises(PipelineDefError):
-                    load_pipeline_yaml(_write_yaml(tmp, data))
+    def test_secrets_validated(self):
         data = _valid_def()
         data["secrets"] = ["bad name"]
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(PipelineDefError):
                 load_pipeline_yaml(_write_yaml(tmp, data))
         data = _valid_def()
-        data["jobs"][0]["output"] = "out/answer.md"
         data["secrets"] = ["API_TOKEN"]
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(
-                load_pipeline_yaml(_write_yaml(tmp, data)).jobs[0].output,
-                "out/answer.md",
+                load_pipeline_yaml(_write_yaml(tmp, data)).secrets, ["API_TOKEN"]
             )
+
+    def test_removed_output_key_rejected(self):
+        data = _valid_def()
+        data["jobs"][0]["output"] = "answer.md"
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(PipelineDefError, "output"):
+                load_pipeline_yaml(_write_yaml(tmp, data))
 
     def test_zero_job_stage_rejected(self):
         data = _valid_def()
@@ -150,6 +149,80 @@ class PipelineValidationTest(unittest.TestCase):
             path = _write_yaml(tmp, data)
             with self.assertRaises(PipelineDefError):
                 load_pipeline_yaml(path)
+
+
+class ScriptNormalizationTest(unittest.TestCase):
+    def _load(self, script):
+        data = _valid_def()
+        data["jobs"][0]["script"] = script
+        with tempfile.TemporaryDirectory() as tmp:
+            return load_pipeline_yaml(_write_yaml(tmp, data)).jobs[0].script
+
+    def test_single_string_becomes_one_element(self):
+        self.assertEqual(self._load("echo hi"), ["echo hi"])
+
+    def test_block_string_kept_as_one_element(self):
+        block = "for f in *; do\n  echo $f\ndone\n"
+        self.assertEqual(self._load(block), [block])
+
+    def test_list_elements_may_contain_newlines(self):
+        self.assertEqual(self._load(["a\nb", "c"]), ["a\nb", "c"])
+
+    def test_empty_or_blank_scripts_rejected(self):
+        for bad in ("", "   \n  ", [], ["   "]):
+            with self.assertRaises(PipelineDefError, msg=repr(bad)):
+                self._load(bad)
+
+
+class InputsValidationTest(unittest.TestCase):
+    def _def(self, inputs):
+        data = {
+            "name": "demo",
+            "stages": ["a", "b", "c"],
+            "jobs": [
+                {"name": "x", "stage": "a", "script": "echo"},
+                {"name": "y", "stage": "a", "script": "echo"},
+                {"name": "z", "stage": "b", "script": "echo"},
+                {"name": "w", "stage": "c", "script": "echo"},
+            ],
+        }
+        if inputs is not ...:
+            data["jobs"][3]["inputs"] = inputs
+        return data
+
+    def _load(self, inputs):
+        with tempfile.TemporaryDirectory() as tmp:
+            return load_pipeline_yaml(_write_yaml(tmp, self._def(inputs))).jobs[3]
+
+    def test_omitted_means_default(self):
+        self.assertIsNone(self._load(...).inputs)
+
+    def test_empty_list_means_none(self):
+        self.assertEqual(self._load([]).inputs, [])
+
+    def test_valid_inputs_keep_yaml_order(self):
+        self.assertEqual(
+            self._load(["b/z", "a/y", "a/x"]).inputs, ["b/z", "a/y", "a/x"]
+        )
+
+    def test_invalid_inputs_rejected(self):
+        cases = {
+            "bare job name": ["z"],
+            "unknown stage": ["nope/z"],
+            "unknown job": ["a/nope"],
+            "same stage": ["c/w"],
+            "later stage": None,  # built below
+            "duplicate": ["a/x", "a/x"],
+            "too many parts": ["a/x/y"],
+        }
+        for label, inputs in cases.items():
+            data = self._def(inputs if inputs is not None else [])
+            if label == "later stage":
+                # Job in stage b reads from stage c.
+                data["jobs"][2]["inputs"] = ["c/w"]
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(PipelineDefError):
+                    load_pipeline_yaml(_write_yaml(tmp, data))
 
 
 class DuplicateKeyLoaderTest(unittest.TestCase):

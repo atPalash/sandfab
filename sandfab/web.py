@@ -1,6 +1,7 @@
 """FastAPI web server and REST/SSE/WebSocket API for the Sandfab dashboard."""
 
 import asyncio
+import hmac
 import json
 import os
 import time
@@ -9,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import yaml
+from croniter import croniter
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,8 +21,10 @@ from sandfab.models import (
     JobDef,
     PipelineDef,
     PipelineDefError,
+    ScheduleDef,
     is_safe_name,
     load_pipeline_yaml,
+    parse_pipeline_yaml_text,
     validate_pipeline_def,
 )
 from sandfab.shell_session import ShellManager
@@ -31,6 +35,45 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 class RunRequest(BaseModel):
     confirm: bool = False
+    from_stage: str | None = None
+
+
+def _schedule_state_path(name: str) -> Path:
+    return config.CONTROL_ROOT / "schedules" / f"{name}.json"
+
+
+def _schedule_attempts(name: str) -> int:
+    if name not in registry.scheduled_attempts:
+        try:
+            data = json.loads(_schedule_state_path(name).read_text(encoding="utf-8"))
+            registry.scheduled_attempts[name] = int(data.get("attempts", 0))
+        except (OSError, ValueError, TypeError):
+            registry.scheduled_attempts[name] = 0
+    return registry.scheduled_attempts[name]
+
+
+def _set_schedule_attempts(name: str, attempts: int) -> None:
+    attempts = max(0, attempts)
+    registry.scheduled_attempts[name] = attempts
+    path = _schedule_state_path(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"attempts": attempts}) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _authorized_schedule_override(request: Request) -> bool:
+    """Require the configured owner token for re-enabling an exhausted schedule."""
+    expected = os.environ.get("SANDFAB_SCHEDULE_OVERRIDE_TOKEN")
+    supplied = request.headers.get("authorization", "")
+    return bool(
+        expected
+        and supplied.startswith("Bearer ")
+        and hmac.compare_digest(supplied[7:], expected)
+    )
 
 
 class DuplicateRequest(BaseModel):
@@ -62,10 +105,15 @@ class PipelinePayload(BaseModel):
     stages: list[str]
     jobs: list[JobDef]
     secrets: list[str] = []
+    timeout: int | None = None
+    schedule: ScheduleDef | None = None
+
+
+class YamlValidateRequest(BaseModel):
+    yaml: str
 
 
 # -- definition storage helpers --------------------------------------------
-
 
 def _def_path(name: str) -> Path:
     if not is_safe_name(name):
@@ -100,9 +148,7 @@ def _list_definitions() -> list[PipelineDef]:
     return result
 
 
-def _save_definition_atomic(definition: PipelineDef) -> Path:
-    path = _def_path(definition.name)
-    config.DEFINITIONS_ROOT.mkdir(parents=True, exist_ok=True)
+def _definition_to_data(definition: PipelineDef) -> dict:
     data = {
         "name": definition.name,
         "stages": list(definition.stages),
@@ -111,13 +157,46 @@ def _save_definition_atomic(definition: PipelineDef) -> Path:
                 "name": job.name,
                 "stage": job.stage,
                 "script": list(job.script),
-                **({"output": job.output} if job.output is not None else {}),
+                **({"inputs": list(job.inputs)} if job.inputs is not None else {}),
             }
             for job in definition.jobs
         ],
     }
     if definition.secrets:
         data["secrets"] = list(definition.secrets)
+    if definition.timeout is not None:
+        data["timeout"] = definition.timeout
+    if definition.schedule is not None:
+        data["schedule"] = definition.schedule.dict(exclude_none=True)
+    return data
+
+
+def _definition_to_json(definition: PipelineDef) -> dict:
+    return {
+        "name": definition.name,
+        "stages": list(definition.stages),
+        "jobs": [
+            {
+                "name": j.name,
+                "stage": j.stage,
+                "script": list(j.script),
+                "inputs": None if j.inputs is None else list(j.inputs),
+            }
+            for j in definition.jobs
+        ],
+        "secrets": list(definition.secrets),
+        "timeout": definition.timeout,
+        "schedule": (
+            definition.schedule.dict(exclude_none=True)
+            if definition.schedule is not None else None
+        ),
+    }
+
+
+def _save_definition_atomic(definition: PipelineDef) -> Path:
+    path = _def_path(definition.name)
+    config.DEFINITIONS_ROOT.mkdir(parents=True, exist_ok=True)
+    data = _definition_to_data(definition)
     tmp = path.with_suffix(".yml.tmp")
     tmp.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     os.replace(tmp, path)
@@ -133,6 +212,8 @@ def _validate_payload(payload: PipelinePayload) -> PipelineDef:
             stages=payload.stages,
             jobs=payload.jobs,
             secrets=payload.secrets,
+            timeout=payload.timeout,
+            schedule=payload.schedule,
         )
         return validate_pipeline_def(defn)
     except PipelineDefError as exc:
@@ -161,7 +242,11 @@ def _persist_run_status(run: runner.RunState) -> None:
                     "name": stage.name,
                     "status": stage.status.value,
                     "jobs": [
-                        {"name": job.name, "status": job.status.value}
+                        {
+                            "name": job.name,
+                            "status": job.status.value,
+                            "reused": job.reused,
+                        }
                         for job in stage.jobs
                     ],
                 }
@@ -219,6 +304,55 @@ def _persist_all_runs() -> None:
         _persist_run_status(run)
 
 
+async def _scheduled_pipeline_loop() -> None:
+    """Start due scheduled pipelines without an external scheduler."""
+    next_runs: dict[str, float] = {}
+    while True:
+        now = time.time()
+        for definition in _list_definitions():
+            schedule = definition.schedule
+            if schedule is None or not schedule.enabled:
+                next_runs.pop(definition.name, None)
+                continue
+            if definition.name not in next_runs:
+                due = croniter(schedule.cron, now).get_next(float)
+                next_runs[definition.name] = due
+            due = next_runs[definition.name]
+            if now < due:
+                continue
+            next_runs[definition.name] = croniter(schedule.cron, now).get_next(float)
+
+            current = registry.runs.get(definition.name)
+            if current is not None and current.status in (
+                PipelineStatus.RUNNING,
+                PipelineStatus.TIMEDOUT,
+            ):
+                continue
+            if current is None:
+                persisted = _read_persisted_status(definition.name)
+                if persisted is not None and persisted.get("status") in (
+                    PipelineStatus.RUNNING.value,
+                    PipelineStatus.TIMEDOUT.value,
+                ):
+                    continue
+            attempts = _schedule_attempts(definition.name) + 1
+            _set_schedule_attempts(definition.name, attempts)
+            if attempts >= 3:
+                # Count this attempt before disabling, regardless of its
+                # eventual outcome.
+                schedule.enabled = False
+                _save_definition_atomic(definition)
+            if current is not None:
+                runner.clear_run(current)
+
+            registry.definitions[definition.name] = definition
+            run = runner.build_run(definition)
+            registry.runs[definition.name] = run
+            runner.start_run(run)
+            runner.notify_state_change()
+        await asyncio.sleep(1)
+
+
 # -- state serialization ---------------------------------------------------
 
 
@@ -252,6 +386,10 @@ def _serialize_pipeline_summary(defn: PipelineDef) -> dict:
                         "exit_code": job.exit_code,
                         "work_dir": str(job.work_dir),
                         "has_log": job.log_path.is_file(),
+                        "has_result": context.result_path(job).is_file(),
+                        "reused": job.reused,
+                        "warnings": list(job.warnings),
+                        "error": job.error,
                     }
                 )
             stages_out.append(
@@ -269,6 +407,9 @@ def _serialize_pipeline_summary(defn: PipelineDef) -> dict:
             p_stage = persisted_stages.get(stage_name)
             p_jobs = {
                 j["name"]: j["status"] for j in (p_stage.get("jobs") or [])
+            } if p_stage else {}
+            p_reused = {
+                j["name"]: bool(j.get("reused")) for j in (p_stage.get("jobs") or [])
             } if p_stage else {}
             stage_status = (
                 p_stage.get("status", JobStatus.PENDING.value)
@@ -295,6 +436,10 @@ def _serialize_pipeline_summary(defn: PipelineDef) -> dict:
                         "exit_code": None,
                         "work_dir": str(work_dir),
                         "has_log": log_path.is_file(),
+                        "has_result": (work_dir / context.RESULT_NAME).is_file(),
+                        "reused": p_reused.get(job.name, False),
+                        "warnings": [],
+                        "error": None,
                     }
                 )
             stages_out.append(
@@ -309,6 +454,11 @@ def _serialize_pipeline_summary(defn: PipelineDef) -> dict:
         "name": defn.name,
         "status": status,
         "is_active": is_active,
+        "is_scheduled": bool(defn.schedule and defn.schedule.enabled),
+        "schedule": (
+            defn.schedule.dict(exclude_none=True)
+            if defn.schedule is not None else None
+        ),
         "has_wait": has_wait,
         "stage_count": len(stages_out),
         "job_count": sum(len(s["jobs"]) for s in stages_out),
@@ -402,12 +552,18 @@ def create_app() -> FastAPI:
 
         runner.add_state_listener(_on_state_change)
         wait_task = asyncio.create_task(runner.wait_detection_loop(interval=0.5))
+        schedule_task = asyncio.create_task(_scheduled_pipeline_loop())
         try:
             yield
         finally:
             wait_task.cancel()
+            schedule_task.cancel()
             try:
                 await wait_task
+            except asyncio.CancelledError:
+                pass
+            try:
+                await schedule_task
             except asyncio.CancelledError:
                 pass
             runner.remove_state_listener(_on_state_change)
@@ -415,6 +571,15 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="Sandfab Dashboard", lifespan=lifespan)
     app.state.shells = shells
+
+    @app.middleware("http")
+    async def _static_revalidate(request: Request, call_next):
+        # Static JS/CSS must revalidate (etag) so a rebuilt image reaches
+        # already-open tabs on reload instead of stale cached assets.
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     if _STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
@@ -458,23 +623,65 @@ def create_app() -> FastAPI:
                     "name": j.name,
                     "stage": j.stage,
                     "script": list(j.script),
-                    "output": j.output,
+                    "inputs": None if j.inputs is None else list(j.inputs),
                 }
                 for j in defn.jobs
             ],
             "secrets": list(defn.secrets),
+            "timeout": defn.timeout,
+            "schedule": (
+                defn.schedule.dict(exclude_none=True)
+                if defn.schedule is not None else None
+            ),
             "status": summary["status"],
             "is_active": summary["is_active"],
             "has_wait": summary["has_wait"],
         }
 
+    # -- pipeline.yml modal: generate canonical YAML / validate YAML text --
+    # Neither operation persists anything; Apply + existing Save stay separate.
+
+    @app.post("/api/pipeline-yaml/generate")
+    async def generate_pipeline_yaml(payload: PipelinePayload):
+        # Dump shape only, no cross-field validation: Create-view editor
+        # state (e.g. blank name) must still render as editable YAML (Q13);
+        # submitted text is fully validated by the validate operation.
+        defn = PipelineDef(
+            name=payload.name,
+            stages=payload.stages,
+            jobs=payload.jobs,
+            secrets=payload.secrets,
+            timeout=payload.timeout,
+            schedule=payload.schedule,
+        )
+        return {"yaml": yaml.safe_dump(_definition_to_data(defn), sort_keys=False)}
+
+    @app.post("/api/pipeline-yaml/validate")
+    async def validate_pipeline_yaml(body: YamlValidateRequest):
+        try:
+            defn = parse_pipeline_yaml_text(body.yaml)
+        except PipelineDefError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _definition_to_json(defn)
+
     # -- #4: Save edited pipeline definition -------------------------------
 
     @app.put("/api/pipelines/{name}")
-    async def update_pipeline(name: str, payload: PipelinePayload):
+    async def update_pipeline(name: str, payload: PipelinePayload, request: Request):
         old_path = _def_path(name)
         _load_definition(name)  # Ensure target exists and name is safe.
         defn = _validate_payload(payload)
+        if (
+            defn.schedule is not None
+            and defn.schedule.enabled
+            and _schedule_attempts(name) >= 3
+        ):
+            if not _authorized_schedule_override(request):
+                raise HTTPException(
+                    status_code=403,
+                    detail="schedule exhausted; authenticated owner override required",
+                )
+            _set_schedule_attempts(name, 0)
         if defn.name != name:
             run = registry.runs.get(name)
             if run is not None and run.status in (
@@ -497,6 +704,7 @@ def create_app() -> FastAPI:
                 registry.runs.pop(name, None)
             old_path.unlink(missing_ok=True)
             _status_path(name).unlink(missing_ok=True)
+            _schedule_state_path(name).unlink(missing_ok=True)
             registry.definitions.pop(name, None)
             runner.notify_state_change()
         else:
@@ -538,7 +746,7 @@ def create_app() -> FastAPI:
                     name=j.name,
                     stage=j.stage,
                     script=list(j.script),
-                    output=j.output,
+                    inputs=None if j.inputs is None else list(j.inputs),
                 )
                 for j in source.jobs
             ],
@@ -569,6 +777,7 @@ def create_app() -> FastAPI:
             registry.runs.pop(name, None)
         path.unlink(missing_ok=True)
         _status_path(name).unlink(missing_ok=True)
+        _schedule_state_path(name).unlink(missing_ok=True)
         registry.definitions.pop(name, None)
         runner.notify_state_change()
         return {"deleted": name}
@@ -579,6 +788,28 @@ def create_app() -> FastAPI:
     async def run_pipeline(name: str, body: RunRequest | None = None):
         defn = _load_definition(name)
         confirm = body.confirm if body is not None else False
+        from_stage = body.from_stage if body is not None else None
+        start_index = 0
+        if from_stage is not None:
+            if from_stage not in defn.stages:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"stage '{from_stage}' is not in pipeline '{name}'",
+                )
+            start_index = defn.stages.index(from_stage)
+            unusable = runner.unusable_prior_stages(
+                name, defn.stages[:start_index], registry.runs.get(name)
+            )
+            if unusable:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"cannot resume at '{from_stage}': earlier stage(s) "
+                        f"{', '.join(unusable)} did not succeed or have no "
+                        "prior output"
+                    ),
+                )
+
         decision = registry.rerun_decision(name, confirm=confirm)
 
         if decision == "block":
@@ -597,15 +828,34 @@ def create_app() -> FastAPI:
                     "needs_confirm": True,
                 },
             )
+        if start_index > 0 and decision == "start" and not confirm:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": f"clear stages from '{from_stage}' onward and resume?",
+                    "needs_confirm": True,
+                },
+            )
         if decision == "clear":
             prev = registry.runs.pop(name, None)
             if prev is not None:
-                runner.clear_run(prev)
+                if start_index > 0:
+                    runner.clear_run_from_stage(prev, start_index)
+                else:
+                    runner.clear_run(prev)
+        elif start_index > 0:
+            runner.clear_stage_trees(name, defn.stages[start_index:])
 
+        # A successfully accepted manual run starts a fresh three-attempt
+        # schedule budget; it does not implicitly re-enable an exhausted
+        # schedule.
+        _set_schedule_attempts(name, 0)
         registry.definitions[name] = defn
         run = runner.build_run(defn)
+        if start_index > 0:
+            runner.mark_prior_stages_complete(run, start_index)
         registry.runs[name] = run
-        runner.start_run(run)
+        runner.start_run(run, start_index=start_index)
         runner.notify_state_change()
         return _serialize_pipeline_summary(defn)
 
@@ -630,6 +880,47 @@ def create_app() -> FastAPI:
         except runner.CancelError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return _serialize_pipeline_summary(defn)
+
+    # -- Job result.md (redacted) ------------------------------------------
+
+    @app.get("/api/pipelines/{name}/stages/{stage}/jobs/{job}/result")
+    async def get_job_result(name: str, stage: str, job: str):
+        if not (is_safe_name(name) and is_safe_name(stage) and is_safe_name(job)):
+            raise HTTPException(status_code=422, detail="invalid pipeline/stage/job name")
+        path = config.PIPELINE_ROOT / name / stage / job / context.RESULT_NAME
+        try:
+            safe_path = config.assert_contained(path, path)
+        except config.PathSafetyError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        defn = registry.definitions.get(name)
+        if defn is None:
+            try:
+                defn = _load_definition(name)
+            except HTTPException:
+                defn = None
+        secrets = list(defn.secrets) if defn is not None else []
+        content = context.read_result(safe_path, secrets)
+        if content is None:
+            raise HTTPException(status_code=404, detail="result not found")
+
+        warnings: list[str] = []
+        error = None
+        reused = False
+        run = registry.runs.get(name)
+        if run is not None:
+            for st in run.stages:
+                for js in st.jobs:
+                    if st.name == stage and js.name == job:
+                        warnings, error, reused = list(js.warnings), js.error, js.reused
+        return {
+            "pipeline": name,
+            "stage": stage,
+            "job": job,
+            "content": content,
+            "warnings": warnings,
+            "error": error,
+            "reused": reused,
+        }
 
     # -- #10: Fetch historical console.log ---------------------------------
 

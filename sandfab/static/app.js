@@ -23,6 +23,8 @@
       logQuery: "",
       logContent: "",
       logHasRaw: false,
+      view: "terminal", // "terminal" | "result"
+      result: null, // { content, warnings, error, reused } | { missing: true }
       ws: null,
       xterm: null,
       fitAddon: null,
@@ -44,13 +46,19 @@
       originalName: null,
       name: "",
       secrets: [],
-      stages: [], // [{ name, jobs: [{ name, scriptText, output }] }]
+      timeoutMinutes: 60,
+      scheduleCron: "0 9 * * *",
+      scheduleEnabled: false,
+      stages: [], // [{ name, jobs: [{ name, scriptText, inputsText }] }]
       selectedStageIdx: 0,
       selectedJobIdx: 0,
       openStageMenu: null,
+      railScrollTop: 0,
+      railRevealPending: false,
       isActive: false,
       dirty: false,
       error: "",
+      yamlModal: null, // null | { text, originalText, error, loading }
     },
     sse: null,
   };
@@ -210,24 +218,35 @@
   // -- Status rendering helpers ------------------------------------------
 
   function statusBadge(p) {
+    let result;
     switch (p.status) {
       case "RUNNING":
-        return `<span class="bf-badge st-running">&#9654; Running</span>` +
+        result = `<span class="bf-badge st-running">&#9654; Running</span>` +
           (p.has_wait ? `<div class="bf-sm st-paused">&#9679; Waiting for input</div>` : "");
+        break;
       case "TIMEDOUT":
-        return `<span class="bf-badge st-paused">&#10074;&#10074; Paused</span>` +
+        result = `<span class="bf-badge st-paused">&#10074;&#10074; Paused</span>` +
           `<div class="bf-sm st-paused">Timeout reached</div>`;
+        break;
       case "SUCCESS":
-        return `<span class="bf-badge st-passed">&#10003; Passed</span>`;
+        result = `<span class="bf-badge st-passed">&#10003; Passed</span>`;
+        break;
       case "FAILED":
-        return `<span class="bf-badge st-failed">&#10005; Failed</span>`;
+        result = `<span class="bf-badge st-failed">&#10005; Failed</span>`;
+        break;
       case "CANCELLED":
-        return `<span class="bf-badge st-idle">&#9632; Cancelled</span>`;
+        result = `<span class="bf-badge st-idle">&#9632; Cancelled</span>`;
+        break;
       case "ORPHANED":
-        return `<span class="bf-badge st-paused">&#9888; Orphaned</span>`;
+        result = `<span class="bf-badge st-paused">&#9888; Orphaned</span>`;
+        break;
       default:
-        return `<span class="bf-badge st-idle">&#9675; Idle</span>`;
+        result = `<span class="bf-badge st-idle">&#9675; Idle</span>`;
     }
+    const scheduled = p.is_scheduled
+      ? `<span class="bf-badge st-scheduled">&#9200; Scheduled</span>`
+      : "";
+    return `<span class="bf-status-inline">${result}${scheduled}</span>`;
   }
 
   function stageDot(p, st, idx) {
@@ -239,9 +258,28 @@
     else if (st.status === "TIMEDOUT") { cls = "sd-warn"; label = "&#10074;&#10074;"; }
     else if (st.status === "WAIT") { cls = "sd-warn"; label = "?"; }
     else if (st.status === "RUNNING") { cls = "sd-run"; label = "&#9654;"; }
-    return `<button class="stage-dot ${cls} ${isSel ? "sd-active" : ""}" ` +
+    const jobs = st.jobs.map((job) => {
+      const statusClass = job.status === "SUCCESS" ? "st-passed"
+        : job.status === "FAILED" ? "st-failed"
+          : ["RUNNING", "WAIT", "TIMEDOUT"].includes(job.status) ? "st-running"
+            : "st-idle";
+      return `<div class="stage-job-row"><span>${esc(job.name)}</span>` +
+        `<span class="stage-job-status ${statusClass}">${esc(job.status)}</span></div>`;
+    }).join("");
+    const canRun = !["RUNNING", "TIMEDOUT"].includes(p.status);
+    return `<span class="stage-hover">` +
+      `<button class="stage-dot ${cls} ${isSel ? "sd-active" : ""}" ` +
       `title="${esc(st.name)} (${esc(st.status)})" ` +
-      `data-open-stage="${esc(p.name)}::${esc(st.name)}">${label}</button>`;
+      `aria-label="${esc(st.name)}: ${esc(st.status)}; hover for jobs and actions" ` +
+      `data-open-stage="${esc(p.name)}::${esc(st.name)}">${label}</button>` +
+      `<div class="stage-pop" role="group" aria-label="${esc(st.name)} jobs and actions">` +
+      `<div class="stage-pop-head"><strong>${esc(st.name)}</strong>` +
+      `<span class="stage-job-status ${st.status === "SUCCESS" ? "st-passed" : st.status === "FAILED" ? "st-failed" : "st-idle"}">${esc(st.status)}</span></div>` +
+      `<div class="stage-job-list">${jobs}</div>` +
+      (canRun
+        ? `<button class="stage-run-btn" data-action="resume-stage" data-name="${esc(p.name)}" data-stage="${esc(st.name)}">Rerun stage</button>`
+        : `<div class="stage-run-note">Pipeline is active</div>`) +
+      `</div></span>`;
   }
 
   function primaryActionBtn(p) {
@@ -251,6 +289,15 @@
     if (p.status === "TIMEDOUT") {
       return `<button class="bf-btn bf-btn-sm" data-action="resume" data-name="${esc(p.name)}">Resume</button>`;
     }
+    if (["FAILED", "CANCELLED", "ORPHANED"].includes(p.status)) {
+      const nextStageIndex = p.stages.findIndex((stage) => stage.status !== "SUCCESS");
+      const nextStage = p.stages[nextStageIndex];
+      if (nextStage) {
+        return `<button class="bf-btn bf-btn-sm" data-action="resume-stage" ` +
+          `data-name="${esc(p.name)}" data-stage="${esc(nextStage.name)}" ` +
+          `title="Resume from ${esc(nextStage.name)}">Resume at stage ${nextStageIndex + 1}</button>`;
+      }
+    }
     if (p.status === "FAILED") {
       return `<button class="bf-btn bf-btn-sm" data-action="run" data-name="${esc(p.name)}">Retry</button>`;
     }
@@ -259,29 +306,45 @@
 
   // -- Pipeline actions --------------------------------------------------
 
-  async function handleRun(name) {
+  async function handleRun(name, fromStage = null) {
+    const pipeline = state.pipelines.find((item) => item.name === name);
+    const fromStageIndex = fromStage
+      ? pipeline?.stages.findIndex((stage) => stage.name === fromStage) ?? -1
+      : -1;
+    const requestBody = (confirm) => JSON.stringify({
+      confirm,
+      ...(fromStage ? { from_stage: fromStage } : {}),
+    });
     let res = await api(`/api/pipelines/${encodeURIComponent(name)}/run`, {
       method: "POST",
-      body: JSON.stringify({ confirm: false }),
+      body: requestBody(false),
     });
     if (res.status === 409 && res.data && res.data.needs_confirm) {
-      if (!window.confirm(`Clear previous run of '${name}' and start a new run?`)) return;
+      const prompt = fromStageIndex > 0
+        ? `Clear '${fromStage}' and later stages of '${name}', keeping earlier output?`
+        : fromStage
+          ? `Clear previous run of '${name}' and start from '${fromStage}'?`
+        : `Clear previous run of '${name}' and start a new run?`;
+      if (!window.confirm(prompt)) return;
       res = await api(`/api/pipelines/${encodeURIComponent(name)}/run`, {
         method: "POST",
-        body: JSON.stringify({ confirm: true }),
+        body: requestBody(true),
       });
     }
     if (!res.ok) {
       showToast(res.data?.detail || "Failed to start pipeline");
       return;
     }
-    showToast(`Started ${name}`);
+    showToast(fromStageIndex > 0
+      ? `Resuming ${name} from ${fromStage}`
+      : fromStage ? `Started ${name} from ${fromStage}` : `Started ${name}`);
     await fetchPipelines();
     render();
-    // Auto-open terminal on first stage/job if user has none open
+    // Auto-open the first job of the stage being run.
     const p = state.pipelines.find((x) => x.name === name);
-    if (p && p.stages.length && p.stages[0].jobs.length) {
-      openJobTerminal(name, p.stages[0].name, p.stages[0].jobs[0].name, true);
+    const stage = p?.stages.find((item) => item.name === fromStage) || p?.stages[0];
+    if (stage && stage.jobs.length) {
+      openJobTerminal(name, stage.name, stage.jobs[0].name, true);
     }
   }
 
@@ -363,6 +426,8 @@
     state.term.logQuery = "";
     state.term.logContent = "";
     state.term.logHasRaw = false;
+    state.term.view = "terminal";
+    state.term.result = null;
     if (!preserveFollow) state.term.followActive = false;
 
     const meta = findJobMeta(pipelineName, stageName, jobName);
@@ -408,9 +473,27 @@
     return false;
   }
 
-  // Strip xterm mouse-tracking enable sequences (?1000h/?1002h/?1003h/?1006h/?1015h)
-  // so normal mouse drag always selects text in TUI apps like Copilot CLI.
-  const MOUSE_TRACKING_RE = /\x1b\[\?(?:1000|1002|1003|1006|1015)h/g;
+  // Strip mouse-tracking mode changes, including combined modes such as
+  // ?1000;1006h, so wheel events scroll xterm instead of entering the PTY.
+  // Historical log terminals only: live terminals (interactive shells and
+  // live job terminals) pass these sequences through untouched, so an
+  // application that requests mouse tracking there (e.g. Copilot
+  // interactive in a pipeline job) owns wheel/click events.
+  const MOUSE_TRACKING_RE =
+    /\x1b\[\?(?:1000|1002|1003|1006|1015)(?:;(?:1000|1002|1003|1006|1015))*[hl]/g;
+
+  // VS Code-style hand-over: while an application owns the terminal
+  // (alternate buffer, e.g. Copilot interactive), hide the viewport
+  // scrollbar so it cannot steal wheel input from the application.
+  // The scrollbar returns with the normal buffer.
+  function watchTerminalAppControl(host, term) {
+    const sync = () => {
+      host.classList.toggle(
+        "xterm-app-control", term.buffer.active.type === "alternate");
+    };
+    sync();
+    term.buffer.onBufferChange(sync);
+  }
 
   function getAllXtermText(term) {
     const buf = term.buffer.active;
@@ -439,6 +522,7 @@
     if (fitAddon) term.loadAddon(fitAddon);
     term.open(host);
     if (fitAddon) fitAddon.fit();
+    watchTerminalAppControl(host, term);
 
     state.term.xterm = term;
     state.term.fitAddon = fitAddon;
@@ -482,10 +566,7 @@
       ws.send(JSON.stringify({ type: "resize", rows: term.rows, cols: term.cols }));
     };
     ws.onmessage = (ev) => {
-      const cleaned = typeof ev.data === "string"
-        ? ev.data.replace(MOUSE_TRACKING_RE, "")
-        : ev.data;
-      term.write(cleaned);
+      term.write(ev.data);
       if (state.term.autoScroll) term.scrollToBottom();
     };
     term.onData((data) => {
@@ -570,6 +651,17 @@
     return true;
   }
 
+  async function showJobResult() {
+    const t = state.term;
+    teardownTermSocket();
+    t.view = "result";
+    const res = await api(
+      `/api/pipelines/${encodeURIComponent(t.pipeline)}/stages/${encodeURIComponent(t.stage)}/jobs/${encodeURIComponent(t.job)}/result`
+    );
+    t.result = res.ok && res.data ? res.data : { missing: true };
+    render();
+  }
+
   async function fetchJobLogs() {
     const { pipeline, stage, job, logQuery } = state.term;
     if (!pipeline || !stage || !job) return;
@@ -612,18 +704,73 @@
       originalName: null,
       name: "",
       secrets: [],
+      timeoutMinutes: 60,
+      scheduleCron: "0 9 * * *",
+      scheduleEnabled: false,
       stages: [
         {
           name: "build",
-          jobs: [{ name: "compile", scriptText: "echo \"hello from sandfab\"", output: "" }],
+          jobs: [{ name: "compile", scriptText: "echo \"hello from sandfab\"", inputsText: "" }],
         },
       ],
       selectedStageIdx: 0,
       selectedJobIdx: 0,
       openStageMenu: null,
+      railScrollTop: 0,
+      railRevealPending: false,
       isActive: false,
       dirty: false,
       error: "",
+      yamlModal: null,
+    };
+  }
+
+  // Job inputs: null = default (previous stage), [] = none, else stage/job list.
+  function inputsToText(inputs) {
+    if (!Array.isArray(inputs)) return "";
+    return inputs.length ? inputs.join(", ") : "none";
+  }
+
+  function textToInputs(text) {
+    const value = (text || "").trim();
+    if (!value) return null;
+    if (value.toLowerCase() === "none") return [];
+    return value.split(/[\s,]+/).filter(Boolean);
+  }
+
+  // Definition JSON -> editor state. Shared by loadEditor and YAML Apply
+  // so Apply (Q12) is exactly the load mapping, dirty flag aside.
+  function definitionToEditorState(d, base) {
+    const stages = d.stages.map((stName) => ({
+      name: stName,
+      jobs: d.jobs
+        .filter((j) => j.stage === stName)
+        .map((j) => ({
+          name: j.name,
+          scriptText: (j.script || []).join("\n"),
+          inputsText: inputsToText(j.inputs),
+        })),
+    }));
+    return {
+      isNew: base.isNew,
+      originalName: base.originalName,
+      name: d.name,
+      secrets: Array.isArray(d.secrets) ? d.secrets : [],
+      timeoutMinutes: Number.isInteger(d.timeout) && d.timeout > 0
+        ? Math.max(1, Math.ceil(d.timeout / 60))
+        : 60,
+      scheduleCron: d.schedule?.cron || "0 9 * * *",
+      scheduleEnabled: d.schedule?.enabled === true,
+      stages,
+      selectedStageIdx: 0,
+      selectedJobIdx: 0,
+      openStageMenu: null,
+      railScrollTop: 0,
+      railRevealPending: false,
+      isActive: base.isActive,
+      dirty: base.dirty,
+      error: "",
+      yamlModal: null,
     };
   }
 
@@ -635,29 +782,12 @@
       return;
     }
     const d = res.data;
-    const stages = d.stages.map((stName) => ({
-      name: stName,
-      jobs: d.jobs
-        .filter((j) => j.stage === stName)
-        .map((j) => ({
-          name: j.name,
-          scriptText: (j.script || []).join("\n"),
-          output: j.output || "",
-        })),
-    }));
-    state.editor = {
+    state.editor = definitionToEditorState(d, {
       isNew: false,
       originalName: d.name,
-      name: d.name,
-      secrets: Array.isArray(d.secrets) ? d.secrets : [],
-      stages,
-      selectedStageIdx: 0,
-      selectedJobIdx: 0,
-      openStageMenu: null,
       isActive: Boolean(d.is_active),
       dirty: false,
-      error: "",
-    };
+    });
   }
 
   function syncSelectedJobFromForm() {
@@ -668,10 +798,10 @@
     const nameInput = document.getElementById("ed-job-name");
     const stageSelect = document.getElementById("ed-job-stage");
     const scriptArea = document.getElementById("ed-job-script");
-    const outputInput = document.getElementById("ed-job-output");
+    const inputsInput = document.getElementById("ed-job-inputs");
     if (nameInput) job.name = nameInput.value.trim();
     if (scriptArea) job.scriptText = scriptArea.value;
-    if (outputInput) job.output = outputInput.value.trim();
+    if (inputsInput) job.inputsText = inputsInput.value.trim();
     if (stageSelect) {
       const targetIdx = Number(stageSelect.value);
       if (!Number.isNaN(targetIdx) && targetIdx !== ed.selectedStageIdx && ed.stages[targetIdx]) {
@@ -683,17 +813,28 @@
         ed.stages[targetIdx].jobs.push(job);
         ed.selectedStageIdx = targetIdx;
         ed.selectedJobIdx = ed.stages[targetIdx].jobs.length - 1;
+        ed.railRevealPending = true;
       }
     }
   }
 
-  async function saveEditor() {
+  // Editor state -> PipelinePayload JSON. Shared by Save and YAML generate
+  // so the modal shows exactly what Save would persist (Q1/Q15).
+  function buildEditorPayload() {
     syncSelectedJobFromForm();
     const ed = state.editor;
-    ed.error = "";
 
     const nameEl = document.getElementById("ed-pipe-name");
     if (nameEl) ed.name = nameEl.value.trim();
+    const cronEl = document.getElementById("ed-schedule-cron");
+    const enabledEl = document.getElementById("ed-schedule-enabled");
+    const timeoutEl = document.getElementById("ed-timeout-minutes");
+    const timeoutMinutes = timeoutEl ? Number(timeoutEl.value) : ed.timeoutMinutes;
+    const timeoutSeconds = Math.round(timeoutMinutes * 60);
+    ed.timeoutMinutes = timeoutMinutes;
+    const scheduleCron = cronEl ? cronEl.value.trim() : ed.scheduleCron;
+    ed.scheduleCron = scheduleCron;
+    ed.scheduleEnabled = enabledEl ? enabledEl.checked : ed.scheduleEnabled;
 
     const secrets = Array.isArray(ed.secrets) ? ed.secrets : [];
 
@@ -709,12 +850,25 @@
           name: jb.name.trim(),
           stage: st.name.trim(),
           script,
-          output: jb.output.trim() || null,
+          inputs: textToInputs(jb.inputsText),
         });
       }
     }
 
-    const payload = { name: ed.name, stages, jobs, secrets };
+    return {
+      name: ed.name,
+      stages,
+      jobs,
+      secrets,
+      timeout: timeoutSeconds,
+      schedule: scheduleCron ? { cron: scheduleCron, enabled: ed.scheduleEnabled } : null,
+    };
+  }
+
+  async function saveEditor() {
+    const ed = state.editor;
+    ed.error = "";
+    const payload = buildEditorPayload();
     const url = ed.isNew
       ? "/api/pipelines"
       : `/api/pipelines/${encodeURIComponent(ed.originalName)}`;
@@ -731,6 +885,83 @@
     ed.dirty = false;
     showToast(ed.isNew ? `Created ${ed.name}` : `Saved ${ed.name}`);
     navigate("/pipelines");
+  }
+
+  // -- pipeline.yml modal (show/edit YAML, Apply only; Save persists) ----
+
+  async function openYamlModal() {
+    const ed = state.editor;
+    const payload = buildEditorPayload();
+    const modal = { text: "", originalText: "", error: "", loading: true };
+    ed.yamlModal = modal;
+    render();
+    const res = await api("/api/pipeline-yaml/generate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (state.editor !== ed || ed.yamlModal !== modal) return;
+    if (!res.ok) {
+      ed.yamlModal = null;
+      ed.error = typeof res.data?.detail === "string"
+        ? res.data.detail
+        : "Could not generate pipeline.yml";
+      render();
+      return;
+    }
+    const text = res.data?.yaml || "";
+    modal.text = text;
+    modal.originalText = text;
+    modal.loading = false;
+    render();
+  }
+
+  function closeYamlModal() {
+    const ed = state.editor;
+    const modal = ed.yamlModal;
+    if (!modal) return;
+    const textarea = document.getElementById("ed-yaml-text");
+    const current = textarea ? textarea.value : modal.text;
+    if (!modal.loading
+      && current !== modal.originalText
+      && !window.confirm("Discard edited pipeline.yml?")) {
+      return;
+    }
+    ed.yamlModal = null;
+    render();
+  }
+
+  async function applyYamlModal() {
+    const ed = state.editor;
+    const modal = ed.yamlModal;
+    if (!modal) return;
+    const textarea = document.getElementById("ed-yaml-text");
+    if (textarea) modal.text = textarea.value;
+    const res = await api("/api/pipeline-yaml/validate", {
+      method: "POST",
+      body: JSON.stringify({ yaml: modal.text }),
+    });
+    if (state.editor !== ed || ed.yamlModal !== modal) return;
+    if (!res.ok) {
+      modal.error = typeof res.data?.detail === "string"
+        ? res.data.detail
+        : "Validation failed";
+      render();
+      return;
+    }
+    state.editor = definitionToEditorState(res.data, {
+      isNew: ed.isNew,
+      originalName: ed.originalName,
+      isActive: ed.isActive,
+      dirty: true,
+    });
+    render();
+  }
+
+  async function copyYamlModal() {
+    const textarea = document.getElementById("ed-yaml-text");
+    const text = textarea ? textarea.value : (state.editor.yamlModal?.text || "");
+    const ok = await copyText(text);
+    showToast(ok ? "Copied pipeline.yml" : "Copy failed");
   }
 
   // -- Renderers ---------------------------------------------------------
@@ -772,6 +1003,8 @@
                       <div class="menu-pop" role="menu">
                         <button class="menu-item" data-menu-edit="${esc(p.name)}">Edit</button>
                         <button class="menu-item" data-menu-copy="${esc(p.name)}">Copy</button>
+                        ${!["RUNNING", "TIMEDOUT"].includes(p.status) ? p.stages.map((stage, idx) => `<button class="menu-item stage-menu-item" data-action="resume-stage" data-name="${esc(p.name)}" data-stage="${esc(stage.name)}">Start at ${idx + 1}: ${esc(stage.name)}</button>`).join("") : ""}
+                        ${["FAILED", "CANCELLED", "ORPHANED"].includes(p.status) ? `<button class="menu-item" data-action="run" data-name="${esc(p.name)}">Run from start</button>` : ""}
                         ${p.status === "TIMEDOUT" ? `<button class="menu-item st-failed" data-action="cancel" data-name="${esc(p.name)}">Cancel</button>` : ""}
                         <button class="menu-item st-failed" data-menu-delete="${esc(p.name)}" ${p.is_active ? "disabled title='Cannot delete while active'" : ""}>Delete</button>
                       </div>
@@ -864,6 +1097,9 @@
             <strong>&gt;_ Job terminal</strong>
             <span class="bf-badge ${jobStatus === "RUNNING" ? "st-running" : jobStatus === "FAILED" ? "st-failed" : jobStatus === "SUCCESS" ? "st-passed" : "st-paused"}" style="margin-left:8px;">${esc(jobStatus)}</span>
             <span class="bf-sm" style="margin-left:8px;">${esc(t.pipeline)} / ${esc(t.stage)} / ${esc(t.job)}</span>
+            ${meta?.job?.reused ? `<span class="bf-badge st-paused" style="margin-left:8px;" title="Result kept from the previous run">reused</span>` : ""}
+            ${(meta?.job?.warnings || []).map((w) => `<span class="bf-badge st-paused" style="margin-left:8px;">&#9888; ${esc(w)}</span>`).join("")}
+            ${meta?.job?.error ? `<span class="bf-badge st-failed" style="margin-left:8px;">${esc(meta.job.error)}</span>` : ""}
           </div>
           <div class="bf-actions bf-wrap">
             <button class="bf-pill ${t.followActive ? "bf-pill-green" : ""}" id="btn-follow">
@@ -879,14 +1115,16 @@
             <select class="bf-select" id="term-job-select">${options.join("")}</select>
           </div>
           <div class="bf-actions bf-wrap">
-            ${t.mode === "log" ? `<input type="search" class="bf-search" style="max-width:180px;padding:3px 8px;" id="term-log-search" placeholder="Search logs..." value="${esc(t.logQuery)}" />` : ""}
+            <button class="bf-pill ${t.view === "result" ? "bf-pill-active" : ""}" id="btn-term-view" title="Switch between the terminal and the job's result.md">${t.view === "result" ? "Show terminal" : "Show result"}</button>
+            ${t.mode === "log" && t.view === "terminal" ? `<input type="search" class="bf-search" style="max-width:180px;padding:3px 8px;" id="term-log-search" placeholder="Search logs..." value="${esc(t.logQuery)}" />` : ""}
             <button class="bf-pill" id="btn-copy-term" title="Copy selected text, or all output if nothing is selected">Copy</button>
             <button class="bf-pill ${t.autoScroll ? "bf-pill-active" : ""}" id="btn-autoscroll">Auto-scroll: ${t.autoScroll ? "On" : "Off"}</button>
           </div>
         </div>
 
         <div id="term-body-slot">
-          ${t.mode === "live" || (t.logHasRaw && !t.logQuery.trim() && window.Terminal)
+          ${t.view === "result" ? renderJobResult(t.result)
+            : t.mode === "live" || (t.logHasRaw && !t.logQuery.trim() && window.Terminal)
             ? `<div class="bf-term-viewport" id="xterm-host"></div>`
             : `<pre class="bf-log-pre" id="log-pre">${esc(t.logContent)}</pre>`
           }
@@ -902,7 +1140,14 @@
     `;
   }
 
+  function renderJobResult(result) {
+    if (!result) return `<div class="bf-empty">Loading result...</div>`;
+    if (result.missing) return `<div class="bf-empty">No result.md yet. It is written when the job ends.</div>`;
+    return `<pre class="bf-log-pre" id="log-pre">${esc(result.content)}</pre>`;
+  }
+
   function renderTerminalBodyOnly() {
+    if (state.term.view === "result") return;
     const slot = document.getElementById("term-body-slot");
     if (!slot) return;
     const t = state.term;
@@ -984,7 +1229,7 @@
       }).join("");
 
       return `
-        <div class="ed-stage">
+        <div class="ed-stage" data-stage-card="${sIdx}">
           <div class="ed-stage-top">
             <span><span class="st-num">${num}</span> <strong>${esc(st.name)}</strong></span>
             <span class="bf-actions">
@@ -1017,6 +1262,7 @@
           </div>
           <div class="bf-actions bf-wrap">
             ${ed.dirty ? `<span class="bf-pill bf-pill-active">&#9679; Unsaved changes</span>` : ""}
+            <button class="bf-btn" id="ed-show-yaml">Show pipeline.yml</button>
             <button class="bf-btn" id="ed-cancel">Cancel</button>
             <button class="bf-btn bf-btn-primary" id="ed-save">Save pipeline</button>
           </div>
@@ -1030,6 +1276,17 @@
             <div class="ed-label">Pipeline name ${ed.isActive ? `<span class="bf-sm">(cannot rename while active)</span>` : ""}</div>
             <input class="ed-input" id="ed-pipe-name" value="${esc(ed.name)}" placeholder="my-pipeline" ${ed.isActive ? "readonly" : ""} />
           </div>
+          <div>
+            <div class="ed-label">Cron schedule</div>
+            <input class="ed-input" id="ed-schedule-cron" value="${esc(ed.scheduleCron)}" placeholder="0 9 * * *" />
+            <div class="bf-sm">UTC; fields are minute, hour, day-of-month, month, day-of-week. Leave blank to disable scheduling. Default: <code>0 9 * * *</code> (daily at 09:00).</div>
+            <div class="ed-schedule-row"><input id="ed-schedule-enabled" type="checkbox" ${ed.scheduleEnabled ? "checked" : ""} /><label class="ed-label" for="ed-schedule-enabled">Enabled</label></div>
+          </div>
+          <div>
+            <div class="ed-label">Run timeout (minutes)</div>
+            <input class="ed-input" id="ed-timeout-minutes" type="number" min="1" step="1" value="${esc(ed.timeoutMinutes)}" />
+            <div class="bf-sm">The pipeline is marked timed out if it runs longer than this limit.</div>
+          </div>
         </div>
 
         <div class="ed-grid">
@@ -1038,7 +1295,9 @@
               <strong>Stages (top &rarr; bottom)</strong>
               <button class="bf-btn bf-btn-sm" id="ed-add-stage">+ Stage</button>
             </div>
-            ${stagesHtml}
+            <div class="ed-rail-list">
+              ${stagesHtml}
+            </div>
           </aside>
 
           <section class="ed-main" aria-label="Edit selected job">
@@ -1066,8 +1325,8 @@
                 <textarea class="ed-textarea" id="ed-job-script">${esc(curJob.scriptText)}</textarea>
               </div>
               <div>
-                <div class="ed-label">Output file <span class="bf-sm">(optional relative path passed downstream via $PREV / $CONTEXT)</span></div>
-                <input class="ed-input" id="ed-job-output" value="${esc(curJob.output)}" placeholder="artifact.txt" />
+                <div class="ed-label">Inputs <span class="bf-sm">(blank = previous stage's results; stage/job list, comma separated; "none" = no inputs)</span></div>
+                <input class="ed-input" id="ed-job-inputs" value="${esc(curJob.inputsText)}" placeholder="previous stage" />
               </div>
               <div class="ed-foot">
                 <button class="bf-btn bf-btn-danger" id="ed-delete-job" ${curStage.jobs.length <= 1 ? "disabled title='Stage must have at least 1 job'" : ""}>Delete job</button>
@@ -1076,6 +1335,24 @@
             ` : `<div class="bf-empty">Select a job on the left to edit it.</div>`}
           </section>
         </div>
+
+        ${ed.yamlModal ? `
+        <div class="ed-modal-backdrop" id="ed-yaml-backdrop">
+          <div class="ed-modal" role="dialog" aria-modal="true" aria-label="pipeline.yml">
+            <div class="ed-modal-head">
+              <strong>pipeline.yml</strong>
+              <span class="bf-sm">Edit or paste a whole pipeline definition, then Apply. Nothing is saved until you press Save pipeline.</span>
+            </div>
+            ${ed.yamlModal.error ? `<div class="ed-error ed-modal-error">${esc(ed.yamlModal.error)}</div>` : ""}
+            <textarea class="ed-textarea ed-yaml-textarea" id="ed-yaml-text" spellcheck="false">${esc(ed.yamlModal.loading ? "Generating pipeline.yml..." : ed.yamlModal.text)}</textarea>
+            <div class="ed-modal-foot">
+              <button class="bf-btn bf-btn-sm" id="ed-yaml-copy">Copy YAML</button>
+              <span class="ed-modal-spacer"></span>
+              <button class="bf-btn" id="ed-yaml-cancel">Cancel</button>
+              <button class="bf-btn bf-btn-primary" id="ed-yaml-apply" ${ed.yamlModal.loading ? "disabled" : ""}>Apply YAML</button>
+            </div>
+          </div>
+        </div>` : ""}
       </div>
     `;
   }
@@ -1157,6 +1434,7 @@
     if (fitAddon) term.loadAddon(fitAddon);
     term.open(host);
     if (fitAddon) fitAddon.fit();
+    watchTerminalAppControl(host, term);
 
     state.shells.xterm = term;
     state.shells.fitAddon = fitAddon;
@@ -1213,7 +1491,7 @@
     ws.onmessage = (ev) => {
       if (state.shells.ws !== ws) return;
       if (typeof ev.data === "string") {
-        term.write(ev.data.replace(MOUSE_TRACKING_RE, ""));
+        term.write(ev.data);
       }
     };
     ws.onclose = async () => {
@@ -1313,7 +1591,7 @@
     const isTerms = state.view === "terminals";
     const isAnalytics = state.view === "analytics";
     const crumb = isTerms
-      ? "Sandfab Terminals"
+      ? "Terminals"
       : isAnalytics
         ? "Analytics"
         : state.view === "editor"
@@ -1337,7 +1615,7 @@
             </a>
             <a href="/terminals" class="sf-nav-item ${isTerms ? "active" : ""}" data-nav="/terminals">
               <span class="sf-nav-icon">&gt;_</span>
-              <span>Sandfab Terminals</span>
+              <span>Terminals</span>
             </a>
             <a href="/analytics" class="sf-nav-item ${isAnalytics ? "active" : ""}" data-nav="/analytics">
               <span class="sf-nav-icon">&#9783;</span>
@@ -1376,7 +1654,7 @@
 
     return `
       <div class="sf-page-head">
-        <h1 class="sf-page-title">Sandfab Terminals</h1>
+        <h1 class="sf-page-title">Terminals</h1>
         <p class="sf-page-sub">Open an interactive shell in the Sandfab environment (e.g. authenticate CLIs, edit files, or debug).</p>
       </div>
 
@@ -1434,7 +1712,38 @@
     `;
   }
 
+  // The stage menu lives inside the scrolling rail, where an absolutely
+  // positioned popup is clipped at the scrollport edge. Pin it fixed,
+  // placed by rail-scroll.js so it stays fully in the viewport.
+  function positionOpenStageMenu() {
+    const ed = state.editor;
+    if (ed.openStageMenu === null || ed.openStageMenu === undefined) return;
+    const btn = appEl.querySelector(`[data-stage-menu="${ed.openStageMenu}"]`);
+    const pop = btn && btn.closest(".menu-wrap") && btn.closest(".menu-wrap").querySelector(".menu-pop");
+    if (!btn || !pop) return;
+    const btnRect = btn.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    const place = RailScroll.computeMenuPlacement({
+      buttonTop: btnRect.top,
+      buttonBottom: btnRect.bottom,
+      buttonRight: btnRect.right,
+      menuWidth: popRect.width,
+      menuHeight: popRect.height,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+    pop.style.position = "fixed";
+    pop.style.top = `${place.top}px`;
+    pop.style.left = `${place.left}px`;
+    pop.style.right = "auto";
+    pop.style.zIndex = "60";
+  }
+
   function render() {
+    if (state.view === "editor") {
+      const list = appEl.querySelector(".ed-rail-list");
+      if (list) state.editor.railScrollTop = list.scrollTop;
+    }
     let inner = "";
     if (state.view === "dashboard") {
       document.title = "Sandfab — Pipelines";
@@ -1450,6 +1759,32 @@
       inner = renderAnalyticsHtml();
     }
     appEl.innerHTML = renderLayoutHtml(inner);
+    if (state.view === "editor") {
+      const list = appEl.querySelector(".ed-rail-list");
+      if (list) {
+        list.scrollTop = RailScroll.clampScrollTop(
+          state.editor.railScrollTop || 0, list.scrollHeight, list.clientHeight);
+        if (state.editor.railRevealPending) {
+          state.editor.railRevealPending = false;
+          const target = list.querySelector(
+            `[data-select-job="${state.editor.selectedStageIdx}:${state.editor.selectedJobIdx}"]`)
+            || list.querySelector(`[data-stage-card="${state.editor.selectedStageIdx}"]`);
+          if (target) {
+            const listRect = list.getBoundingClientRect();
+            const targetRect = target.getBoundingClientRect();
+            list.scrollTop = RailScroll.revealScrollTop({
+              scrollTop: list.scrollTop,
+              clientHeight: list.clientHeight,
+              scrollHeight: list.scrollHeight,
+              targetTop: list.scrollTop + (targetRect.top - listRect.top),
+              targetHeight: targetRect.height,
+            });
+          }
+        }
+        state.editor.railScrollTop = list.scrollTop;
+      }
+      positionOpenStageMenu();
+    }
     if (
       state.view === "dashboard" &&
       state.term.open &&
@@ -1464,6 +1799,7 @@
   // -- Event delegation --------------------------------------------------
 
   appEl.addEventListener("click", async (ev) => {
+    if (ev.target.id === "ed-yaml-backdrop") { closeYamlModal(); return; }
     const t = ev.target.closest("button, a, th, .ed-job, .bf-pipe-cell, .sf-term-tab");
     if (!t) {
       if (state.openMenu !== null || state.editor.openStageMenu !== null) {
@@ -1501,6 +1837,10 @@
       return;
     }
     if (t.id === "ed-save") { await saveEditor(); return; }
+    if (t.id === "ed-show-yaml") { await openYamlModal(); return; }
+    if (t.id === "ed-yaml-apply") { await applyYamlModal(); return; }
+    if (t.id === "ed-yaml-copy") { await copyYamlModal(); return; }
+    if (t.id === "ed-yaml-cancel") { closeYamlModal(); return; }
     if (t.id === "sort-name") {
       state.sortOrder = state.sortOrder === "asc" ? "desc" : "asc";
       await fetchPipelines();
@@ -1516,6 +1856,7 @@
     if (t.dataset.action) {
       const name = t.dataset.name;
       if (t.dataset.action === "run") await handleRun(name);
+      else if (t.dataset.action === "resume-stage") await handleRun(name, t.dataset.stage);
       else if (t.dataset.action === "resume") await handleResume(name);
       else if (t.dataset.action === "cancel") await handleCancel(name);
       return;
@@ -1560,6 +1901,15 @@
       return;
     }
     if (t.id === "btn-close-term") { closeTerminal(); render(); return; }
+    if (t.id === "btn-term-view") {
+      const term = state.term;
+      if (term.view === "result") {
+        await openJobTerminal(term.pipeline, term.stage, term.job, true);
+      } else {
+        await showJobResult();
+      }
+      return;
+    }
     if (t.id === "btn-follow") {
       state.term.followActive = !state.term.followActive;
       render();
@@ -1618,10 +1968,11 @@
       if (!name || !name.trim()) return;
       ed.stages.push({
         name: name.trim(),
-        jobs: [{ name: "job-1", scriptText: "echo \"running\"", output: "" }],
+        jobs: [{ name: "job-1", scriptText: "echo \"running\"", inputsText: "" }],
       });
       ed.selectedStageIdx = ed.stages.length - 1;
       ed.selectedJobIdx = 0;
+      ed.railRevealPending = true;
       ed.dirty = true;
       render();
       return;
@@ -1631,9 +1982,10 @@
       const sIdx = Number(t.dataset.addJob);
       const st = ed.stages[sIdx];
       if (!st || st.jobs.length >= 5) return;
-      st.jobs.push({ name: `job-${st.jobs.length + 1}`, scriptText: "echo \"running\"", output: "" });
+      st.jobs.push({ name: `job-${st.jobs.length + 1}`, scriptText: "echo \"running\"", inputsText: "" });
       ed.selectedStageIdx = sIdx;
       ed.selectedJobIdx = st.jobs.length - 1;
+      ed.railRevealPending = true;
       ed.dirty = true;
       render();
       return;
@@ -1644,6 +1996,7 @@
       if (i > 0) {
         [ed.stages[i - 1], ed.stages[i]] = [ed.stages[i], ed.stages[i - 1]];
         ed.selectedStageIdx = i - 1;
+        ed.railRevealPending = true;
         ed.dirty = true;
         render();
       }
@@ -1655,6 +2008,7 @@
       if (i < ed.stages.length - 1) {
         [ed.stages[i + 1], ed.stages[i]] = [ed.stages[i], ed.stages[i + 1]];
         ed.selectedStageIdx = i + 1;
+        ed.railRevealPending = true;
         ed.dirty = true;
         render();
       }
@@ -1708,6 +2062,17 @@
     }
   });
 
+  // Track rail scrolling (capture: scroll events do not bubble) so the
+  // next re-render restores the position the user left the rail at.
+  appEl.addEventListener("scroll", (ev) => {
+    const list = ev.target && ev.target.closest ? ev.target.closest(".ed-rail-list") : null;
+    if (!list) return;
+    state.editor.railScrollTop = list.scrollTop;
+    positionOpenStageMenu();
+  }, true);
+
+  window.addEventListener("resize", () => positionOpenStageMenu());
+
   appEl.addEventListener("input", async (ev) => {
     if (ev.target.id === "search-input") {
       state.q = ev.target.value;
@@ -1719,6 +2084,10 @@
       state.term.logQuery = ev.target.value;
       await fetchJobLogs();
       renderTerminalBodyOnly();
+      return;
+    }
+    if (ev.target.id === "ed-yaml-text") {
+      if (state.editor.yamlModal) state.editor.yamlModal.text = ev.target.value;
       return;
     }
     if (ev.target.id === "ed-pipe-name") {
@@ -1743,6 +2112,10 @@
       const [stName, jbName] = ev.target.value.split("::");
       await openJobTerminal(state.term.pipeline, stName, jbName, false);
     }
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.editor.yamlModal) closeYamlModal();
   });
 
   connectSSE();

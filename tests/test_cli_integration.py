@@ -218,6 +218,24 @@ class CliIntegrationTest(unittest.TestCase):
             "retained\n",
         )
 
+    def test_from_stage_refused_when_earlier_job_failed(self):
+        self._write_pipeline(
+            jobs=[
+                {"name": "compile", "stage": "build", "script": ["echo ok"]},
+                {"name": "unit", "stage": "test", "script": ["exit 1"]},
+                {"name": "ship", "stage": "deploy", "script": ["echo shipped"]},
+            ],
+            stages=["build", "test", "deploy"],
+        )
+        first = self._run("demo", "run", "--yes")
+        self.assertNotEqual(first.returncode, 0)
+        self.assertTrue((self.root / "pipeline/demo/test").is_dir())
+
+        refused = self._run("demo", "run", "--from-stage", "deploy", "--yes")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("test", refused.stderr)
+        self.assertFalse((self.root / "pipeline/demo/deploy/ship/result.md").exists())
+
     def test_status_marks_missing_tmux_run_as_orphaned(self):
         runs_root = self.root / ".sandfab" / "runs"
         runs_root.mkdir(parents=True)
