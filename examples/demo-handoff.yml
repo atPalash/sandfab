@@ -1,14 +1,14 @@
+# Run fuw.py to install and authenticate the AI clients used below.
 # Stage handoff tour: terminal commands, a bash script, Python, and AI clients.
 #
-# Every job is a plain terminal job. Handoff is automatic (intents/handoff.md):
+# Every job is a plain terminal job. Handoff is automatic:
 #   - inputs: the previous stage's results, in inputs/<stage>/<job>.md and
 #     combined in $INPUT_FILE; `inputs: [stage/job, ...]` picks others.
 #   - brief:  AGENTS.md lists the inputs and asks AI clients to write result.md.
 #   - result: result.md written by the job, else its cleaned terminal output.
 # Open a job and choose "Show result" to see what was passed on.
 #
-#   ./sandfab.sh add examples/demo-handoff.yml && ./sandfab.sh demo-handoff run
-#   ./sandfab.sh demo-handoff run --from-stage ai     # reuse collect + analyze
+# To reuse earlier results, rerun from the ai stage in the dashboard.
 name: demo-handoff
 stages: [collect, analyze, ai, report]
 jobs:

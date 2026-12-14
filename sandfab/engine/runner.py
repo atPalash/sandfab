@@ -3,23 +3,24 @@
 `runner.py` owns the mutable run state (`RunState`/`StageState`/`JobState`,
 plain dataclasses because they hold live asyncio/PTY handles) and the
 orchestration on top of `PtySession`: stage sequencing, parallel jobs within a
-stage, skip propagation, the timeout freeze (`SIGSTOP`) and resume (`SIGCONT`),
-per-run directory trees, the re-run tree clear, and the best-effort
+stage, skip propagation, timeout termination and restart,
+per-run directory trees and the best-effort
 wait-detection poll. Nothing about the web layer lives here.
 """
 
 import asyncio
-import json
 import os
-import shutil
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from sandfab import config, context, registry
+from sandfab import config
+from sandfab.engine import handoff
 from sandfab.models import PipelineDef
-from sandfab.pty_session import PtySession
 from sandfab.states import JobStatus, PipelineStatus
+from sandfab.storage import runs, workspace
+from sandfab.terminal.pty import PtySession
 
 # A job in one of these states is finished for this run segment; await_stage
 # never awaits it and start_stage never respawns it.
@@ -34,30 +35,6 @@ class CancelError(Exception):
     """Raised when cancel is requested for a run that is not active."""
 
 
-# Optional state-change hooks (e.g. SSE broadcaster in web.py).
-_state_listeners: list = []
-
-
-def add_state_listener(callback) -> None:
-    if callback not in _state_listeners:
-        _state_listeners.append(callback)
-
-
-def remove_state_listener(callback) -> None:
-    try:
-        _state_listeners.remove(callback)
-    except ValueError:
-        pass
-
-
-def notify_state_change() -> None:
-    for cb in list(_state_listeners):
-        try:
-            cb()
-        except Exception:
-            pass
-
-
 # -- state -----------------------------------------------------------------
 
 
@@ -68,14 +45,14 @@ class JobState:
     script: list[str]
     work_dir: Path
     log_path: Path
-    # None = default inputs (previous stage); see context.job_inputs.
+    # None = default inputs (previous stage); see handoff.job_inputs.
     inputs: list[str] | None = None
     status: JobStatus = JobStatus.PENDING
     pty: PtySession | None = None
     exit_code: int | None = None
     started_at: float | None = None
     finished_at: float | None = None
-    # --from-stage: result kept from the previous run, not executed now.
+    # Partial rerun: result kept from the previous run, not executed now.
     reused: bool = False
     warnings: list[str] = field(default_factory=list)
     # Why the job failed outside its own exit code (e.g. result.md error).
@@ -122,6 +99,18 @@ class RunState:
     task: asyncio.Task | None = None
     timer: asyncio.Task | None = None
     secrets: list[str] = field(default_factory=list)
+    on_change: Callable[["RunState"], None] | None = None
+
+    def changed(self):
+        if self.on_change:
+            self.on_change(self)
+
+    def close(self):
+        for stage in self.stages:
+            for job in stage.jobs:
+                if job.pty is not None:
+                    job.pty.close()
+                job.started.set()
 
 
 def build_run(definition: PipelineDef) -> RunState:
@@ -134,15 +123,8 @@ def build_run(definition: PipelineDef) -> RunState:
                 stage=stage_name,
                 script=list(job.script),
                 inputs=None if job.inputs is None else list(job.inputs),
-                work_dir=config.PIPELINE_ROOT
-                / definition.name
-                / stage_name
-                / job.name,
-                log_path=config.CONTROL_ROOT
-                / definition.name
-                / stage_name
-                / job.name
-                / "console.log",
+                work_dir=workspace.job_dir(definition.name, stage_name, job.name),
+                log_path=workspace.log_path(definition.name, stage_name, job.name),
             )
             for job in definition.jobs
             if job.stage == stage_name
@@ -160,13 +142,7 @@ def build_run(definition: PipelineDef) -> RunState:
 
 
 async def start_stage(run: RunState, stage: StageState) -> None:
-    """Spawn every not-yet-started job in the stage. IDEMPOTENT.
-
-    A job that already holds a live PtySession is left untouched, so a resume
-    can call this on its in-flight stage to spawn only the jobs a timeout
-    caught before they started, without respawning the revived ones. Does not
-    await any job's completion.
-    """
+    """Start jobs without a PTY, including jobs reset by resume."""
     secrets_env = {
         secret: os.environ[secret] for secret in run.secrets if secret in os.environ
     }
@@ -174,9 +150,7 @@ async def start_stage(run: RunState, stage: StageState) -> None:
         if job.pty is not None:
             continue
         job.status = JobStatus.RUNNING
-        expected_data = (
-            config.PIPELINE_ROOT / run.pipeline_name / job.stage / job.name
-        )
+        expected_data = config.PIPELINE_ROOT / run.pipeline_name / job.stage / job.name
         expected_control = (
             config.CONTROL_ROOT / run.pipeline_name / job.stage / job.name
         )
@@ -184,16 +158,16 @@ async def start_stage(run: RunState, stage: StageState) -> None:
         config.assert_contained(job.log_path.parent, expected_control)
         job.warnings = []
         job.error = None
-        env = {**secrets_env, **context.prepare_job(run, job)}
+        env = {**secrets_env, **handoff.prepare_job(run, job)}
         session = PtySession(job.script, job.work_dir, job.log_path.parent, env)
         await session.start()
         job.pty = session
         job.started_at = time.time()
         job.started.set()
-        notify_state_change()
+        run.changed()
 
 
-async def run_job(job: JobState) -> None:
+async def run_job(run: RunState, job: JobState) -> None:
     """Await the job's process exit, finalize its result.md, record status.
 
     Finalization runs even when the wait is interrupted (cancel), so every
@@ -211,32 +185,30 @@ async def run_job(job: JobState) -> None:
     job.status = (
         JobStatus.SUCCESS if rc == 0 and job.error is None else JobStatus.FAILED
     )
-    notify_state_change()
+    run.changed()
 
 
 def _finalize_result(job: JobState) -> None:
     try:
-        context.finalize_result(job)
-    except Exception as exc:  # never leave a silently empty "successful" result
+        handoff.finalize_result(job)
+    except handoff.ResultError as exc:
         job.error = str(exc)
         if job.status in (JobStatus.SUCCESS, JobStatus.RUNNING, JobStatus.WAIT):
             job.status = JobStatus.FAILED
 
 
-async def await_stage(stage: StageState) -> None:
+async def await_stage(run: RunState, stage: StageState) -> None:
     """Run every non-terminal job of the stage in parallel to completion.
 
     Awaits only the existing PtySession of each non-terminal job; it never
     creates a PTY and never awaits wait() on a job whose PTY is None.
     """
     await asyncio.gather(
-        *(run_job(job) for job in stage.jobs if job.status not in _TERMINAL)
+        *(run_job(run, job) for job in stage.jobs if job.status not in _TERMINAL)
     )
 
 
-async def execute_run(
-    run: RunState, start_index: int = 0, resume_in_flight: bool = False
-) -> None:
+async def execute_run(run: RunState, start_index: int = 0) -> None:
     """Drive the run's stages from start_index as an asyncio task."""
     previous_failed = False
     try:
@@ -250,13 +222,11 @@ async def execute_run(
                 for job in stage.jobs:
                     job.status = JobStatus.SKIPPED
                     job.started.set()
-                notify_state_change()
+                run.changed()
                 continue
 
-            # Idempotent: spawns every job on a fresh stage, only the
-            # never-started ones on a resume's in-flight stage.
             await start_stage(run, stage)
-            await await_stage(stage)
+            await await_stage(run, stage)
 
             # A stage succeeds only if every job is SUCCESS.
             if any(job.status is not JobStatus.SUCCESS for job in stage.jobs):
@@ -268,7 +238,7 @@ async def execute_run(
             run.status = (
                 PipelineStatus.FAILED if previous_failed else PipelineStatus.SUCCESS
             )
-            notify_state_change()
+            run.changed()
     except Exception:
         if run.status == PipelineStatus.RUNNING:
             run.status = PipelineStatus.FAILED
@@ -280,7 +250,7 @@ async def execute_run(
                     elif job.status == JobStatus.PENDING:
                         job.status = JobStatus.SKIPPED
                         job.started.set()
-            notify_state_change()
+            run.changed()
         raise
     finally:
         # Cancel the timer on every exit from the loop, including the
@@ -311,7 +281,7 @@ def _fire_timeout(run: RunState) -> None:
                     job.pty.kill()
     if run.task is not None:
         run.task.cancel()
-    notify_state_change()
+    run.changed()
 
 
 async def _run_timer(run: RunState) -> None:
@@ -323,7 +293,7 @@ async def _run_timer(run: RunState) -> None:
 def unusable_prior_stages(
     name: str, stages: list[str], run: "RunState | None" = None
 ) -> list[str]:
-    """Earlier stages a --from-stage run cannot reuse.
+    """Earlier stages a partial rerun cannot reuse.
 
     A stage is reusable only if its output tree exists and every one of its
     jobs succeeded in the previous run (the live run if given, else the
@@ -334,12 +304,7 @@ def unusable_prior_stages(
             stage.name: [job.status.value for job in stage.jobs] for stage in run.stages
         }
     else:
-        try:
-            data = json.loads(
-                (config.RUNS_ROOT / f"{name}.json").read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError):
-            data = {}
+        data = runs.restore(name) or {}
         statuses = {
             stage.get("name"): [job.get("status") for job in stage.get("jobs") or []]
             for stage in data.get("stages") or []
@@ -359,7 +324,7 @@ def unusable_prior_stages(
 def mark_prior_stages_complete(run: RunState, start_index: int) -> None:
     """Mark every stage before start_index as reused from a prior run.
 
-    Used by a `--from-stage` run: the stages the user is skipping keep their
+    Used by a partial rerun: the stages the user is skipping keep their
     on-disk output (so later stages can read it) and are shown as SUCCESS with
     no elapsed time, since they were not executed in this run. Their `started`
     events are set so no waiter blocks on a stage that will never run here.
@@ -374,18 +339,17 @@ def mark_prior_stages_complete(run: RunState, start_index: int) -> None:
 def start_run(run: RunState, start_index: int = 0) -> RunState:
     """Launch the execute_run task (from start_index) and its timeout timer."""
     run.started_at = time.time()
-    run.timeout_deadline = run.started_at + config.TIMEOUT_SECONDS
+    run.timeout_deadline = run.started_at + run.timeout_seconds
     run.current_stage_index = start_index
     run.task = asyncio.ensure_future(execute_run(run, start_index=start_index))
     run.timer = asyncio.ensure_future(_run_timer(run))
     return run
 
 
-def resume(name: str) -> RunState:
+def resume(run: RunState | None) -> RunState:
     """Resume a TIMEDOUT run on a fresh timeout budget (FR-25, FINDING 4)."""
-    run = registry.runs.get(name)
     if run is None or run.status != PipelineStatus.TIMEDOUT:
-        raise ResumeError(f"pipeline '{name}' is not resumable")
+        raise ResumeError("pipeline is not resumable")
 
     for stage in run.stages:
         for job in stage.jobs:
@@ -401,25 +365,22 @@ def resume(name: str) -> RunState:
         run.timer.cancel()
     run.status = PipelineStatus.RUNNING
     run.started_at = time.time()
-    run.timeout_deadline = run.started_at + config.TIMEOUT_SECONDS
+    run.timeout_deadline = run.started_at + run.timeout_seconds
     run.timer = asyncio.ensure_future(_run_timer(run))
     run.task = asyncio.ensure_future(
-        execute_run(
-            run, start_index=run.current_stage_index, resume_in_flight=True
-        )
+        execute_run(run, start_index=run.current_stage_index)
     )
-    notify_state_change()
+    run.changed()
     return run
 
 
-def cancel(name: str) -> RunState:
+def cancel(run: RunState | None) -> RunState:
     """Cancel an active (RUNNING or TIMEDOUT) run in-process."""
-    run = registry.runs.get(name)
     if run is None or run.status not in (
         PipelineStatus.RUNNING,
         PipelineStatus.TIMEDOUT,
     ):
-        raise CancelError(f"pipeline '{name}' is not active")
+        raise CancelError("pipeline is not active")
 
     run.status = PipelineStatus.CANCELLED
     if run.timer is not None:
@@ -443,66 +404,11 @@ def cancel(name: str) -> RunState:
 
     if run.task is not None:
         run.task.cancel()
-    notify_state_change()
+    run.changed()
     return run
 
 
 # -- re-run tree clear -----------------------------------------------------
-
-
-def _clear_tree(target: Path, expected: Path) -> None:
-    safe = config.assert_contained(target, expected)
-    if safe.exists():
-        shutil.rmtree(safe)
-
-
-def clear_run(run: RunState) -> None:
-    """Teardown for a confirmed re-run: close PTYs, delete trees, wake waiters.
-
-    Invoked by the 'clear' decision from registry. Each delete target is passed
-    through assert_contained against its intended path before removal, and any
-    job still PENDING with pty is None has its started event set so a PENDING
-    WebSocket waiter is released with the run cleared (FINDING 1).
-    """
-    for stage in run.stages:
-        for job in stage.jobs:
-            if job.pty is not None:
-                job.pty.close()
-
-    _clear_tree(
-        config.PIPELINE_ROOT / run.pipeline_name,
-        config.PIPELINE_ROOT / run.pipeline_name,
-    )
-    _clear_tree(
-        config.CONTROL_ROOT / run.pipeline_name,
-        config.CONTROL_ROOT / run.pipeline_name,
-    )
-
-    for stage in run.stages:
-        for job in stage.jobs:
-            if job.status == JobStatus.PENDING and job.pty is None:
-                job.started.set()
-
-
-def clear_stage_trees(name: str, stages: list[str]) -> None:
-    """Remove only the selected stages' data and control trees."""
-    for stage_name in stages:
-        for root in (config.PIPELINE_ROOT, config.CONTROL_ROOT):
-            target = root / name / stage_name
-            _clear_tree(target, target)
-
-
-def clear_run_from_stage(run: RunState, start_index: int) -> None:
-    """Release an old run and clear data from start_index onward."""
-    for stage in run.stages:
-        for job in stage.jobs:
-            if job.pty is not None:
-                job.pty.close()
-            job.started.set()
-    clear_stage_trees(
-        run.pipeline_name,
-        [stage.name for stage in run.stages[start_index:]],
-    )
 
 
 # -- wait-detection poll ---------------------------------------------------
@@ -524,15 +430,7 @@ def poll_wait_states(run: RunState) -> None:
             waiting = job.pty.is_waiting_on_input()
             if waiting and job.status == JobStatus.RUNNING:
                 job.status = JobStatus.WAIT
-                notify_state_change()
+                run.changed()
             elif not waiting and job.status == JobStatus.WAIT:
                 job.status = JobStatus.RUNNING
-                notify_state_change()
-
-
-async def wait_detection_loop(interval: float = 1.0) -> None:
-    """Background task: poll every registered run roughly once a second."""
-    while True:
-        for run in list(registry.runs.values()):
-            poll_wait_states(run)
-        await asyncio.sleep(interval)
+                run.changed()

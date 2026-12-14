@@ -6,13 +6,11 @@ import os
 import tempfile
 import time
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from sandfab import config, registry, runner
-from sandfab.states import PipelineStatus
+from sandfab import config
 
 
 def _sample_pipeline(name: str = "api-service", script: list[str] | None = None) -> dict:
@@ -51,33 +49,13 @@ class WebApiTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         os.environ["SANDFAB_WORK_ROOT"] = self._tmp.name
         importlib.reload(config)
-        registry.definitions.clear()
-        registry.runs.clear()
-
-        from sandfab import web
-
-        self._web = web
-        self.app = web.create_app()
+        from sandfab.web.app import create_app
+        self.app = create_app()
         self.client_cm = TestClient(self.app)
         self.client = self.client_cm.__enter__()
 
     def tearDown(self):
-        for run in list(registry.runs.values()):
-            for stage in run.stages:
-                for job in stage.jobs:
-                    if job.pty is not None:
-                        try:
-                            job.pty.kill()
-                        except Exception:
-                            pass
-                        job.pty.close()
-            if getattr(run, "timer", None) is not None:
-                run.timer.cancel()
-            if getattr(run, "task", None) is not None:
-                run.task.cancel()
         self.client_cm.__exit__(None, None, None)
-        registry.definitions.clear()
-        registry.runs.clear()
         if self._prev_env is None:
             os.environ.pop("SANDFAB_WORK_ROOT", None)
         else:
@@ -94,6 +72,31 @@ class WebApiTest(unittest.TestCase):
             self.assertIn("text/html", resp.headers["content-type"])
 
     # -- #1 & #2: List & Create --------------------------------------------
+
+    def test_static_assets_revalidate(self):
+        for asset in ("app.js", "editor.js", "terminals.js", "styles.css"):
+            response = self.client.get("/static/" + asset)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers["cache-control"], "no-cache")
+            cached = self.client.get(
+                "/static/" + asset, headers={"If-None-Match": response.headers["etag"]}
+            )
+            self.assertEqual(cached.status_code, 304)
+
+    def test_start_storage_error_is_reported_and_retryable(self):
+        self.client.post("/api/pipelines", json=_sample_pipeline("retryable"))
+        url = "/api/pipelines/retryable/run"
+        with patch("sandfab.storage.runs.save", side_effect=OSError("disk full")):
+            response = self.client.post(url)
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("storage", response.json()["detail"])
+        self.assertEqual(self.client.post(url).status_code, 200)
+        _poll_until(
+            lambda: (
+                self.client.get("/api/pipelines/retryable").json()["status"]
+                == "SUCCESS"
+            )
+        )
 
     def test_list_empty_ignores_bundled_examples(self):
         resp = self.client.get("/api/pipelines")
@@ -739,12 +742,12 @@ class WebApiTest(unittest.TestCase):
             _poll_until(
                 lambda: (
                     self.client.get("/api/pipelines/resumable").json()["status"] == "TIMEDOUT"
-                    and registry.runs["resumable"].stages[0].jobs[0].pty.exit_code is not None
+                    and self.app.state.pipelines.live["resumable"].stages[0].jobs[0].pty.exit_code is not None
                 ),
                 timeout=5.0,
             )
 
-        job = registry.runs["resumable"].stages[0].jobs[0]
+        job = self.app.state.pipelines.live["resumable"].stages[0].jobs[0]
         self.assertEqual(job.status.value, "TIMEDOUT")
         self.assertNotEqual(job.pty.exit_code, 0)
 
@@ -873,11 +876,45 @@ class WebApiTest(unittest.TestCase):
             replayed = ws.receive_text()
         self.assertIn("SANDFAB_SHELL_OK", replayed)
 
-    # -- Persisted status sync with CLI ------------------------------------
+    # -- Persisted status after restart ------------------------------------
 
-    def test_persisted_status_synced_both_ways(self):
+    def test_job_diagnostics_survive_restart(self):
+        from sandfab.web.app import create_app
+
+        url = "/api/pipelines"
+        definition = {
+            "name": "diagnostics",
+            "stages": ["build"],
+            "jobs": [
+                {"name": "empty", "stage": "build", "script": ["exit 7"]},
+                {"name": "broken", "stage": "build", "script": ['mkdir "$RESULT"']},
+            ],
+        }
+        self.assertEqual(self.client.post(url, json=definition).status_code, 201)
+        self.client.post(url + "/diagnostics/run")
+        _poll_until(
+            lambda: self.client.get(url + "/diagnostics").json()["status"] == "FAILED"
+        )
+
+        def jobs():
+            return self.client.get(url).json()["pipelines"][0]["stages"][0]["jobs"]
+
+        before = jobs()
+        self.assertEqual(before[0]["exit_code"], 7)
+        self.assertTrue(before[0]["warnings"])
+        self.assertTrue(before[1]["error"])
+        self.client_cm.__exit__(None, None, None)
+        self.client_cm = TestClient(create_app())
+        self.client = self.client_cm.__enter__()
+        self.assertEqual(jobs(), before)
+        result = self.client.get(
+            url + "/diagnostics/stages/build/jobs/empty/result"
+        ).json()
+        self.assertEqual(result["warnings"], before[0]["warnings"])
+
+    def test_restore_and_update_persisted_status(self):
         self.client.post("/api/pipelines", json=_sample_pipeline("synced"))
-        # Simulate a prior CLI run recorded on disk while registry.runs is empty.
+        # Simulate a prior run recorded on disk while self.app.state.pipelines.live is empty.
         config.RUNS_ROOT.mkdir(parents=True, exist_ok=True)
         (config.RUNS_ROOT / "synced.json").write_text(
             json.dumps(
@@ -887,8 +924,16 @@ class WebApiTest(unittest.TestCase):
                     "session": "sandfab-synced",
                     "updated": time.time(),
                     "stages": [
-                        {"name": "build", "status": "SUCCESS", "jobs": [{"name": "compile", "status": "SUCCESS"}]},
-                        {"name": "test", "status": "SUCCESS", "jobs": [{"name": "unit", "status": "SUCCESS"}]},
+                        {
+                            "name": "build",
+                            "status": "SUCCESS",
+                            "jobs": [{"name": "compile", "status": "SUCCESS"}],
+                        },
+                        {
+                            "name": "test",
+                            "status": "SUCCESS",
+                            "jobs": [{"name": "unit", "status": "SUCCESS"}],
+                        },
                     ],
                 }
             ),
@@ -900,16 +945,20 @@ class WebApiTest(unittest.TestCase):
         self.assertEqual(p["completed_stages"], 2)
 
         # Running from web also updates runs/<name>.json on disk.
-        self.assertEqual(self.client.post("/api/pipelines/synced/run").status_code, 200)
+        url="/api/pipelines/synced/run"
+        warning=self.client.post(url)
+        self.assertEqual(warning.status_code,409)
+        self.assertTrue(warning.json()["needs_confirm"])
+        self.assertEqual(self.client.post(url,json={"confirm":True}).status_code,200)
         _poll_until(
             lambda: self.client.get("/api/pipelines/synced").json()["status"] == "SUCCESS",
             timeout=10.0,
         )
         on_disk = json.loads((config.RUNS_ROOT / "synced.json").read_text(encoding="utf-8"))
         self.assertEqual(on_disk["status"], "SUCCESS")
-        self.assertEqual(on_disk["session"], "web")
+        self.assertNotIn("session", on_disk)
 
-    def test_stale_web_running_status_reconciles_to_orphaned(self):
+    def test_stale_running_status_reconciles_to_orphaned(self):
         self.client.post("/api/pipelines", json=_sample_pipeline("restarted"))
         config.RUNS_ROOT.mkdir(parents=True, exist_ok=True)
         (config.RUNS_ROOT / "restarted.json").write_text(
@@ -917,7 +966,6 @@ class WebApiTest(unittest.TestCase):
                 {
                     "name": "restarted",
                     "status": "RUNNING",
-                    "session": "web",
                     "updated": time.time(),
                     "stages": [
                         {"name": "build", "status": "RUNNING", "jobs": [{"name": "compile", "status": "RUNNING"}]},

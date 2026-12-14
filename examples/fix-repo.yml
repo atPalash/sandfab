@@ -1,17 +1,18 @@
+# Run fuw.py to install glab and the AI clients used below.
 # Fix issues in a GitLab repo that lives inside the container: `glab` for issues
 # and the merge request, plain git over HTTPS for the working copy.
 #
-# Setup (once, from ./sandfab.sh shell; keep the repo on the persistent volume).
-# The image already makes git use glab's login over HTTPS, so only authenticate:
-#   glab auth login --hostname <host> --git-protocol https --token <token>   # api scope
+# Setup (once, from podman compose exec sandfab bash -l; keep the repo on the persistent volume).
+# Git uses the stored glab login for HTTPS.
+#   glab auth login --hostname <host> --git-protocol https   # api scope
 #   git clone https://<host>/group/repo.git ~/work/dev/sandfab
 # Raw console.log is not redacted: never echo the token.
 #
-# Handoff is automatic (intents/handoff.md): each job gets the previous stage's
+# Handoff is automatic: each job gets the previous stage's
 # result.md files as inputs and leaves its own result.md. AI clients run in the
 # job directory (where their brief and inputs are) and get the repo with
 # --add-dir; shell steps cd into the repo.
-#   ./sandfab.sh fix-repo run --from-stage verify
+# To reuse earlier results, rerun from the verify stage in the dashboard.
 name: fix-repo
 stages:
   - analyze

@@ -1,6 +1,6 @@
 """Stage handoff: per-job inputs, the agent brief, and the job's result.md.
 
-See intents/handoff.md. Before a job starts, `prepare_job` writes redacted
+Before a job starts, `prepare_job` writes redacted
 copies of its inputs (default: the previous stage's results) plus an AGENTS.md
 brief into its work dir. After it ends, `finalize_result` guarantees a
 result.md: the one the job/agent wrote, else the cleaned terminal log. The raw
@@ -32,7 +32,10 @@ _ANSI_RE = re.compile(
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 _SECRET_PATTERNS = [
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+    re.compile(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        re.DOTALL,
+    ),
     re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(
         r"(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|access[_-]?key)[A-Za-z0-9_]*)"
@@ -95,8 +98,6 @@ def _read(path: Path) -> str | None:
         return path.read_bytes().decode("utf-8", "replace")
     except OSError:
         return None
-
-
 
 
 class ResultError(Exception):
@@ -165,7 +166,9 @@ def prepare_job(run, job) -> dict[str, str]:
 
     result = result_path(job)
     if listed:
-        inputs_text = "Results of earlier jobs (read these first):\n" + "\n".join(listed)
+        inputs_text = "Results of earlier jobs (read these first):\n" + "\n".join(
+            listed
+        )
     else:
         inputs_text = "This job has no inputs."
     (work_dir / BRIEF_NAME).write_text(

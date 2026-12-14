@@ -1,12 +1,12 @@
+# Run fuw.py to install Copilot, Claude, Kiro and the optional Caveman bundle.
 # Interactive Copilot session, followed by Claude and Kiro reviews.
 # Authenticate inside the container first (dashboard Terminals, or
-# ./sandfab.sh shell): `copilot`, `kiro-cli login`, `claude`.
+# podman compose exec sandfab bash -l): `copilot`, `kiro-cli login`, `claude`.
 #
-# Handoff is automatic (intents/handoff.md): every job receives the previous
+# Handoff is automatic: every job receives the previous
 # stage's results in inputs/ (combined in $INPUT_FILE) plus an AGENTS.md brief,
 # and leaves a result.md that the next stage receives.
-# Re-run the reviews without chatting again:
-#   ./sandfab.sh demo-ai run --from-stage review
+# To reuse earlier results, rerun from the review stage in the dashboard.
 name: demo-ai
 stages:
   - prepare

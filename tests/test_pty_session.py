@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sandfab import config
-from sandfab.pty_session import PtySession, _job_env, _parse_state
+from sandfab.terminal.pty import PtySession, _job_env, _parse_state
 
 
 class JobEnvironmentTest(unittest.TestCase):
