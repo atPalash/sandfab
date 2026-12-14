@@ -1,14 +1,6 @@
 # sandfab — Podman Compose deployment (reference).
 #
-# Mirrors ./sandfab.sh: one long-lived, keep-alive container with a writable
-# root (so jobs can sudo + install packages), persistent AI CLI login volumes,
-# and the sandfab-work named volume at /home/sandfab/work. Host safety comes from
-# rootless Podman + keep-id userns and the absence of read-write host mounts.
-#
-# There is no web server in this MVP — the pipeline view is rendered in the
-# terminal. The container just stays alive; you exec in to run pipelines.
-#
-# Usage (Podman):
+# Usage (Podman): ~/.local/share/sandfab/podman-compose/podman-compose (zoo podman-compose)
 #   podman compose up -d --build                      # build image + start
 #   podman compose exec -it sandfab sandfab demo run  # run a pipeline (TTY)
 #   podman compose exec -i  sandfab sandfab list       # list pipelines
@@ -21,6 +13,11 @@ services:
   sandfab:
     build:
       context: .
+      # Host CA certs (corporate TLS-intercepting proxy) are trusted inside the
+      # image. Defaults to the host's system CA dir; override with
+      # SANDFAB_CA_DIR. An empty dir is fine.
+      additional_contexts:
+        certs: ${SANDFAB_CA_DIR:-/usr/local/share/ca-certificates}
     image: sandfab:latest
     container_name: sandfab
 
@@ -46,6 +43,13 @@ services:
       # Optional: expose the repo's example pipelines read-only at startup.
       # - ./examples:/home/sandfab/work/definitions:ro
 
+    # Same rootless network as plain `podman run` (sandfab.sh): pasta is the
+    # Podman 5 default user-mode network (faster successor to slirp4netns).
+    # podman-compose otherwise creates a sandfab_default bridge whose DNS needs
+    # aardvark-dns; without it, name resolution fails and CLI logins (copilot,
+    # kiro, gh) break.
+    network_mode: pasta
+
     ports:
       - "127.0.0.1:${SANDFAB_PORT:-8000}:8000"
 
@@ -59,6 +63,11 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
 
     restart: unless-stopped
+
+# podman-compose wraps services in a pod by default, but Podman rejects
+# --userns (keep-id above) inside a pod. Run the container standalone.
+x-podman:
+  in_pod: false
 
 # Pin exact names: podman-compose otherwise prefixes them with the project
 # (sandfab_sandfab-work, ...), creating empty volumes separate from the

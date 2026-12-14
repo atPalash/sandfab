@@ -28,8 +28,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Corporate (GE) root CAs: this network uses a TLS-intercepting proxy whose CA
 # the clean Ubuntu image does not trust, so HTTPS to NodeSource / npm / kiro.dev
 # fails. Add the CAs to the system trust store before any HTTPS build step.
-# COPY certs/*.crt /usr/local/share/ca-certificates/
-RUN update-ca-certificates
+# The certs come from the `certs` build context (see compose.yaml), which
+# defaults to the host's /usr/local/share/ca-certificates.
+COPY --from=certs . /tmp/host-certs/
+RUN find /tmp/host-certs -name '*.crt' -exec cp {} /usr/local/share/ca-certificates/ \; \
+    && rm -rf /tmp/host-certs \
+    && update-ca-certificates
 # Node/npm use their own bundle, not the system store, so point them at ours.
 ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 
@@ -57,7 +61,9 @@ ENV SANDFAB_WORK_ROOT=/home/sandfab/work
 # Copilot subscription and a `copilot` login at run time.
 ARG CLAUDE_CODE_VERSION=2.1.337
 ARG CAVEMAN_VERSION=v5.1.0
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/nodesource-setup.sh \
+    && bash /tmp/nodesource-setup.sh \
+    && rm -f /tmp/nodesource-setup.sh \
     && apt-get install -y --no-install-recommends nodejs \
     && npm install -g @github/copilot \
     && npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \

@@ -171,6 +171,27 @@ The named `sandfab-work` volume stores definitions, pipeline output, run status,
 
 - `SANDFAB_PORT` - dashboard port, default `8000`
 - `SANDFAB_TIMEOUT` - default run timeout in seconds, default `3600`
-- `SANDFAB_IMAGE` - image tag used by `sandfab.sh`
+- `SANDFAB_IMAGE` - image tag used by `compose.yaml` / `sandfab.sh`
+- `SANDFAB_CA_DIR` - build-time directory of `*.crt` CA certs to trust in the image (corporate TLS proxy), default `/usr/local/share/ca-certificates`
 
-For Podman Compose, use `podman compose up -d --build` and `podman compose exec -it sandfab sandfab demo run`.
+`compose.yaml` is the single source of truth for the container:
+
+```bash
+podman compose build
+podman compose up -d
+podman compose down
+```
+
+`podman compose` needs `podman-compose` (or `docker-compose`) on `PATH`. If it is missing and you have no root (PEP 668 distros included):
+
+```bash
+python3 -m pip install --target ~/.local/share/podman-compose/lib podman-compose
+mkdir -p ~/.local/bin
+printf '#!/bin/sh\nPYTHONPATH="$HOME/.local/share/podman-compose/lib" exec python3 -m podman_compose "$@"\n' > ~/.local/bin/podman-compose
+chmod +x ~/.local/bin/podman-compose
+```
+
+`sandfab.sh` is deprecated.
+
+
+## Kiro-cli

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# DEPRECATED
 # Build and run the sandfab container with plain podman (no compose needed).
 #   ./sandfab.sh build        build the image
 #   ./sandfab.sh up           start the long-lived container (no web server)
