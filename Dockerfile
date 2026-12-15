@@ -1,4 +1,5 @@
-FROM ubuntu:22.04
+# Ubuntu 24.04 ships Python 3.12 (22.04 had 3.10; dri needs >=3.11).
+FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -40,7 +41,10 @@ ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 # --userns=keep-id:uid=1000,gid=1000. Passwordless sudo lets jobs install
 # packages; under the user namespace, in-container root is still only the
 # unprivileged host user, so this grants no host access.
-RUN groupadd -g 1000 sandfab \
+# ubuntu:24.04 ships a default 'ubuntu' user at uid/gid 1000; remove it first.
+RUN (userdel -r ubuntu 2>/dev/null || true) \
+    && (groupdel ubuntu 2>/dev/null || true) \
+    && groupadd -g 1000 sandfab \
     && useradd -u 1000 -g 1000 -m -s /bin/bash sandfab \
     && echo 'sandfab ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/sandfab \
     && chmod 0440 /etc/sudoers.d/sandfab
