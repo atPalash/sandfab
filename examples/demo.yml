@@ -1,6 +1,6 @@
 # Watchable demo pipeline: 3 sequential stages, parallel jobs within a stage,
 # and a cross-stage artifact read. Short sleeps make the progression visible in
-# the terminal dashboard. Uses only shell builtins + coreutils in the image.
+# the web dashboard. Uses only shell builtins + coreutils in the image.
 #
 # Each job's cwd is /home/sandfab/work/pipeline/demo/<stage>/<job>, so a later
 # stage reaches an earlier job's output by relative path.

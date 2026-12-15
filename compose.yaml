@@ -1,12 +1,8 @@
-# sandfab — Podman Compose deployment (reference).
-#
-# Usage (Podman): ~/.local/share/sandfab/podman-compose/podman-compose (zoo podman-compose)
-#   podman compose up -d --build                      # build image + start
-#   podman compose exec -it sandfab sandfab demo run  # run a pipeline (TTY)
-#   podman compose exec -i  sandfab sandfab list       # list pipelines
-#   podman compose down                                # stop + remove (volume kept)
-#   podman compose down -v                             # also delete the work volume
-#
+# Run the dashboard with rootless Podman from the repository root.
+#   podman compose up -d --build
+#   podman compose exec sandfab bash -l
+#   podman compose down
+# Keep the named volumes to preserve pipeline data and tool logins.
 # NOTE: `keep-id` userns is Podman-only; this file assumes rootless Podman.
 
 services:
@@ -18,7 +14,7 @@ services:
       # SANDFAB_CA_DIR. An empty dir is fine.
       additional_contexts:
         certs: ${SANDFAB_CA_DIR:-/usr/local/share/ca-certificates}
-    image: sandfab:latest
+    image: "${SANDFAB_IMAGE:-sandfab:latest}"
     container_name: sandfab
 
     # Rootless Podman maps the host user onto uid/gid 1000 (the image's sandfab
@@ -35,7 +31,10 @@ services:
 
     volumes:
       - sandfab-work:/home/sandfab/work
-      # Persistent CLI login/session state required by the AI clients.
+      # User-installed tools, shared skills and client configuration.
+      - sandfab-local:/home/sandfab/.local
+      - sandfab-codex:/home/sandfab/.codex
+      - sandfab-agents:/home/sandfab/.agents
       - sandfab-copilot:/home/sandfab/.copilot
       - sandfab-claude:/home/sandfab/.claude
       - sandfab-kiro:/home/sandfab/.kiro
@@ -43,7 +42,7 @@ services:
       # Optional: expose the repo's example pipelines read-only at startup.
       # - ./examples:/home/sandfab/work/definitions:ro
 
-    # Same rootless network as plain `podman run` (sandfab.sh): pasta is the
+    # Same rootless network as plain `podman run`: pasta is the
     # Podman 5 default user-mode network (faster successor to slirp4netns).
     # podman-compose otherwise creates a sandfab_default bridge whose DNS needs
     # aardvark-dns; without it, name resolution fails and CLI logins (copilot,
@@ -83,3 +82,9 @@ volumes:
     name: sandfab-kiro
   sandfab-config:
     name: sandfab-config
+  sandfab-local:
+    name: sandfab-local
+  sandfab-codex:
+    name: sandfab-codex
+  sandfab-agents:
+    name: sandfab-agents

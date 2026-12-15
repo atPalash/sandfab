@@ -1,15 +1,14 @@
 import asyncio
 import importlib
-import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sandfab import config, registry, runner
-from sandfab.models import JobDef, PipelineDef
-from sandfab.runner import (
+from sandfab import config
+from sandfab.engine import runner
+from sandfab.engine.runner import (
     JobState,
     RunState,
     StageState,
@@ -21,8 +20,8 @@ from sandfab.runner import (
     start_run,
     start_stage,
 )
+from sandfab.models import JobDef, PipelineDef
 from sandfab.states import JobStatus, PipelineStatus
-
 
 # Every job now writes its brief/inputs/result to disk, so even the unit tests
 # need a throwaway WORK_ROOT.
@@ -62,8 +61,6 @@ class FakePty:
         self.control_dir = Path(control_dir)
         self._codes = codes
         self.started = False
-        self.stopped = False
-        self.conted = False
         self.closed = False
         self.waiting = False
 
@@ -73,12 +70,6 @@ class FakePty:
 
     async def wait(self):
         return self._codes.get(self.data_dir.name, 0)
-
-    def stop(self):
-        self.stopped = True
-
-    def cont(self):
-        self.conted = True
 
     def close(self):
         self.closed = True
@@ -138,7 +129,7 @@ class ExecuteRunUnitTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(j.status == JobStatus.SUCCESS for j in run.stages[0].jobs))
 
     async def test_from_stage_skips_earlier_and_runs_later(self):
-        # --from-stage: earlier stage marked reused (SUCCESS, never spawned),
+        # Partial rerun: earlier stage marked reused (SUCCESS, never spawned),
         # start_index drives execution from the later stage only.
         definition = _definition(
             "fromstage",
@@ -202,7 +193,7 @@ class StageUnitTest(unittest.IsolatedAsyncioTestCase):
 
         # await_stage must await only the live job's PTY and never touch the
         # terminal one (whose None PTY would raise if awaited).
-        await await_stage(run.stages[0])
+        await await_stage(run, run.stages[0])
 
         self.assertIsNone(done.pty)
         self.assertEqual(done.status, JobStatus.SUCCESS)
@@ -232,7 +223,7 @@ class StageUnitTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(fresh.pty.started)
             self.assertEqual(fresh.status, JobStatus.RUNNING)
             # await_stage never awaits wait() on a None PTY.
-            await await_stage(run.stages[0])
+            await await_stage(run, run.stages[0])
 
         self.assertEqual(revived.status, JobStatus.SUCCESS)
         self.assertEqual(fresh.status, JobStatus.SUCCESS)
@@ -289,8 +280,6 @@ async def _wait_until(cond, timeout=10.0):
 
 class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        registry.definitions.clear()
-        registry.runs.clear()
         self._runs: list[RunState] = []
         # Pin WORK_ROOT to our own writable tmpdir so the real bash jobs write
         # under a directory that exists regardless of what prior test modules
@@ -310,8 +299,6 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
                         except Exception:
                             pass
                         job.pty.close()
-        registry.definitions.clear()
-        registry.runs.clear()
         if self._prev_env is None:
             os.environ.pop("SANDFAB_WORK_ROOT", None)
         else:
@@ -378,7 +365,6 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         )
         run = build_run(definition)
         self._runs.append(run)
-        registry.runs[name] = run
 
         # Large budget; the test drives the timeout deterministically so it
         # fires only once the blocker is actually blocked on its tty read.
@@ -423,7 +409,6 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         )
         run = build_run(definition)
         self._runs.append(run)
-        registry.runs[name] = run
 
         with patch.object(config, "TIMEOUT_SECONDS", 30):
             start_run(run)
@@ -434,7 +419,7 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 and sleeper.status == JobStatus.RUNNING
             )
 
-            cancelled = runner.cancel(name)
+            cancelled = runner.cancel(run)
             self.assertIs(cancelled, run)
             self.assertEqual(run.status, PipelineStatus.CANCELLED)
             # PENDING downstream jobs have their started event released.
@@ -454,7 +439,6 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
         )
         run = build_run(definition)
         self._runs.append(run)
-        registry.runs[name] = run
 
         with patch.object(config, "TIMEOUT_SECONDS", 30):
             start_run(run)
@@ -468,23 +452,22 @@ class RunnerIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 await run.task
             self.assertEqual(run.status, PipelineStatus.TIMEDOUT)
 
-            runner.cancel(name)
+            runner.cancel(run)
             self.assertEqual(run.status, PipelineStatus.CANCELLED)
             rc = await asyncio.wait_for(sleeper.pty.wait(), timeout=5)
             self.assertNotEqual(rc, 0)
 
     async def test_cancel_unknown_or_finished_raises(self):
         with self.assertRaises(runner.CancelError):
-            runner.cancel("no-such-pipeline")
+            runner.cancel(None)
 
         definition = _definition("done-pipe", ["build"], [("ok", "build", ["true"])])
         run = build_run(definition)
         self._runs.append(run)
-        registry.runs["done-pipe"] = run
         await asyncio.wait_for(execute_run(run), timeout=10)
         self.assertEqual(run.status, PipelineStatus.SUCCESS)
         with self.assertRaises(runner.CancelError):
-            runner.cancel("done-pipe")
+            runner.cancel(run)
 
 
 if __name__ == "__main__":

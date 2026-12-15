@@ -1,4 +1,4 @@
-"""Stage handoff (intents/handoff.md): automatic inputs, brief, and result.md.
+"""Stage handoff: automatic inputs, brief, and result.md.
 
 Contract exercised here:
 - context.job_inputs(run, job) -> list[JobState] in input order.
@@ -19,9 +19,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sandfab import config, context, registry, runner
+from sandfab import config
+from sandfab.engine import handoff as context
+from sandfab.engine import runner
+from sandfab.engine.runner import (
+    build_run,
+    execute_run,
+    mark_prior_stages_complete,
+    start_stage,
+)
 from sandfab.models import JobDef, PipelineDef
-from sandfab.runner import build_run, execute_run, mark_prior_stages_complete, start_stage
 from sandfab.states import JobStatus, PipelineStatus
 
 
@@ -60,10 +67,8 @@ class _TmpWorkRoot:
         self._tmp = tempfile.TemporaryDirectory()
         os.environ["SANDFAB_WORK_ROOT"] = self._tmp.name
         importlib.reload(config)
-        registry.runs.clear()
 
     def tearDown(self):
-        registry.runs.clear()
         if self._prev_env is None:
             os.environ.pop("SANDFAB_WORK_ROOT", None)
         else:
@@ -288,12 +293,6 @@ class ScriptedPty:
     def kill(self):
         self._killed.set()
 
-    def stop(self):
-        pass
-
-    def cont(self):
-        pass
-
     def close(self):
         pass
 
@@ -372,7 +371,6 @@ class RunnerHandoffTest(_TmpWorkRoot, unittest.IsolatedAsyncioTestCase):
     async def test_cancel_still_finalizes_result(self):
         run = _run(["a"], [("x", "a")])
         x = _job(run, "a/x")
-        registry.runs["p"] = run
 
         with patch.object(
             runner, "PtySession",
@@ -383,7 +381,7 @@ class RunnerHandoffTest(_TmpWorkRoot, unittest.IsolatedAsyncioTestCase):
                 if x.pty is not None:
                     break
                 await asyncio.sleep(0.01)
-            runner.cancel("p")
+            runner.cancel(run)
             for _ in range(100):
                 if (x.work_dir / "result.md").is_file():
                     break

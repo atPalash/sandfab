@@ -267,5 +267,14 @@ class AssertContainedTest(unittest.TestCase):
             importlib.reload(config)
 
 
+class ScheduleValidationTest(unittest.TestCase):
+    def test_impossible_date_rejected(self):
+        definition = _valid_def()
+        definition["schedule"] = {"enabled": True, "cron": "0 0 31 2 *"}
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(PipelineDefError):
+                load_pipeline_yaml(_write_yaml(root, definition))
+
+
 if __name__ == "__main__":
     unittest.main()

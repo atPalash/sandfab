@@ -8,7 +8,6 @@ FastAPI app instance and cleans them up on shutdown.
 """
 
 import asyncio
-from collections import deque
 import fcntl
 import os
 import pty
@@ -17,10 +16,11 @@ import struct
 import termios
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 
 from sandfab import config
-from sandfab.pty_session import _make_controlling_tty, _READ_SIZE, _Subscriber
+from sandfab.terminal.pty import _READ_SIZE, _make_controlling_tty, _Subscriber
 
 SCROLLBACK_MAX_BYTES = 256 * 1024
 MAX_SHELL_SESSIONS = 12
@@ -196,8 +196,8 @@ class ShellSession:
         if self._loop is not None and self._master_fd is not None:
             try:
                 self._loop.remove_reader(self._master_fd)
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError):
+                return
 
     def _close_master(self) -> None:
         self._remove_reader()

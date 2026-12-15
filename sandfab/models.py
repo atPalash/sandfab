@@ -120,7 +120,7 @@ def _validate(definition: PipelineDef) -> None:
         if not schedule.cron.strip():
             raise PipelineDefError("schedule cron expression cannot be empty")
         try:
-            croniter(schedule.cron)
+            croniter(schedule.cron).get_next(float)
         except (ValueError, KeyError) as exc:
             raise PipelineDefError(
                 f"invalid schedule cron expression '{schedule.cron}'"

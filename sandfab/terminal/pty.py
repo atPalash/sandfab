@@ -247,12 +247,6 @@ class PtySession:
             struct.pack("HHHH", rows, cols, 0, 0),
         )
 
-    def stop(self) -> None:
-        self._killpg(signal.SIGSTOP)
-
-    def cont(self) -> None:
-        self._killpg(signal.SIGCONT)
-
     def kill(self) -> None:
         """Terminate the job shell and descendants, including detached groups."""
         self._killpg(signal.SIGKILL)

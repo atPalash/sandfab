@@ -1,12 +1,11 @@
-import base64
+import json
 import os
-import pty
-import select
-import signal
 import subprocess
 import time
 import unittest
 import uuid
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 
 @unittest.skipUnless(
@@ -19,43 +18,51 @@ class ContainerIntegrationTest(unittest.TestCase):
     def setUp(self):
         image_check = subprocess.run(
             ["podman", "image", "exists", self.image],
+            check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         if image_check.returncode != 0:
             self.skipTest(f"container image not found: {self.image}")
-        tmux_check = subprocess.run(
-            ["podman", "run", "--rm", self.image, "tmux", "-V"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if tmux_check.returncode != 0:
-            self.skipTest(
-                f"container image lacks tmux (build a current image): {self.image}"
-            )
-
         self.name = f"sandfab-test-{uuid.uuid4().hex[:12]}"
         subprocess.run(
-            ["podman", "run", "-d", "--name", self.name, self.image, "sleep", "infinity"],
+            [
+                "podman",
+                "run",
+                "-d",
+                "--name",
+                self.name,
+                "-p",
+                "127.0.0.1::8000",
+                self.image,
+            ],
             check=True,
             stdout=subprocess.DEVNULL,
         )
-        subprocess.run(
-            ["podman", "exec", self.name, "mkdir", "-p", "/home/sandfab/work"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
-
-    def tearDown(self):
-        subprocess.run(
+        self.addCleanup(
+            subprocess.run,
             ["podman", "rm", "-f", self.name],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            check=True,
         )
+        address = subprocess.check_output(
+            ["podman", "port", self.name, "8000/tcp"], text=True
+        ).strip()
+        self.api = f"http://{address}/api/pipelines"
+
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                self._request()
+                break
+            except (URLError, ConnectionError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
 
     def _exec(self, *args, check=True):
         result = subprocess.run(
-            ["podman", "exec", "-w", "/home/sandfab/work", self.name, *args],
+            ["podman", "exec", self.name, *args],
             check=False,
             text=True,
             capture_output=True,
@@ -68,103 +75,77 @@ class ContainerIntegrationTest(unittest.TestCase):
             )
         return result
 
-    def _write_pipeline(self, name, script):
-        content = (
-            f"name: {name}\n"
-            "stages: [build]\n"
-            "jobs:\n"
-            "  - name: job\n"
-            "    stage: build\n"
-            "    script:\n"
-            + "".join(f"      - {line!r}\n" for line in script)
+    def _request(self, path="", method="GET", body=None):
+        request = Request(
+            self.api + path,
+            method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Content-Type": "application/json"},
         )
-        encoded = base64.b64encode(content.encode()).decode()
-        self._exec("sh", "-c", "mkdir -p definitions && "
-                   f"printf '%s' {encoded} | base64 -d > definitions/{name}.yml")
+        with urlopen(request, timeout=5) as response:
+            return json.load(response)
 
-    def _interactive_run_and_detach(self, pipeline):
-        pid, fd = pty.fork()
-        if pid == 0:
-            os.execvp(
-                "podman",
-                [
-                    "podman", "exec", "-it", "-w", "/home/sandfab/work",
-                    self.name, "sandfab", pipeline, "run", "--yes",
+    def test_dashboard_runs_pipeline_and_serves_result(self):
+        self._request(
+            method="POST",
+            body={
+                "name": "demo",
+                "stages": ["build"],
+                "jobs": [
+                    {
+                        "name": "job",
+                        "stage": "build",
+                        "script": ['echo container-ok > "$RESULT"'],
+                    }
                 ],
-            )
-
-        output = bytearray()
-        deadline = time.monotonic() + 30
-        detached = False
-        child_reaped = False
-        try:
-            while time.monotonic() < deadline:
-                ready, _, _ = select.select([fd], [], [], 0.2)
-                if ready:
-                    try:
-                        chunk = os.read(fd, 4096)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    output.extend(chunk)
-                if b"RUNNING" in output and not detached:
-                    os.write(fd, b"\x01d")
-                    detached = True
-            if not detached:
-                self.fail(f"interactive run never reached RUNNING:\n{output!r}")
-
-            _, status = os.waitpid(pid, 0)
-            child_reaped = True
-            self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
-        finally:
-            if not child_reaped and not self._process_exited(pid):
-                os.kill(pid, signal.SIGTERM)
-                os.waitpid(pid, 0)
-            os.close(fd)
-
-    @staticmethod
-    def _process_exited(pid):
-        result = os.waitpid(pid, os.WNOHANG)
-        return result[0] == pid
-
-    def test_pipeline_commands_and_interactive_detach(self):
-        skill_paths = self._exec(
-            "sh", "-c",
-            "test -d \"$HOME/.copilot/caveman\" && "
-            "test -f \"$HOME/.kiro/skills/caveman/SKILL.md\" && "
-            "test -f \"$HOME/.claude/skills/caveman/SKILL.md\" && echo available",
+            },
         )
-        self.assertIn("available", skill_paths.stdout)
-        claude = self._exec("sh", "-c", "command -v claude")
-        self.assertTrue(claude.stdout.strip(), claude.stderr)
+        self._request("/demo/run", "POST")
+        deadline = time.monotonic() + 10
+        status = self._request("/demo")["status"]
+        while status == "RUNNING" and time.monotonic() < deadline:
+            time.sleep(0.1)
+            status = self._request("/demo")["status"]
+        self.assertEqual(status, "SUCCESS")
+        result = self._request("/demo/stages/build/jobs/job/result")
+        self.assertEqual(result["content"].strip(), "container-ok")
 
-        self._write_pipeline("demo", ["echo container-ok"])
-
-        listed = self._exec("sandfab", "list")
-        self.assertIn("demo", listed.stdout)
-
-        completed = self._exec("sandfab", "demo", "run", "--yes")
-        self.assertIn("demo: SUCCESS", completed.stdout)
-
-        status = self._exec("sandfab", "demo", "status")
-        self.assertIn("demo\tSUCCESS", status.stdout)
-        self.assertIn("  build\tSUCCESS", status.stdout)
-        self.assertIn("    job\tSUCCESS", status.stdout)
-
-        self._write_pipeline("interactive", ["sleep 5", "echo detached-ok"])
-        self._interactive_run_and_detach("interactive")
-        time.sleep(1)
-        detached_status = self._exec("sandfab", "interactive", "status")
-        self.assertIn("interactive\tRUNNING", detached_status.stdout)
-        self.assertIn("  build\tRUNNING", detached_status.stdout)
-        self.assertIn("    job\tRUNNING", detached_status.stdout)
-        cancelled = self._exec("sandfab", "interactive", "cancel")
-        self.assertIn("interactive: CANCELLED", cancelled.stdout)
-        cancelled_status = self._exec("sandfab", "interactive", "status")
-        self.assertIn("interactive\tCANCELLED", cancelled_status.stdout)
-        self.assertIn("  build\tRUNNING", cancelled_status.stdout)
-        self.assertIn("    job\tRUNNING", cancelled_status.stdout)
+    def test_setup_wizard_and_user_installed_cli_in_job(self):
+        help_text = self._exec("bash", "-lc", "fuw.py --help").stdout
+        for client in ("codex", "copilot", "claude", "kiro-cli", "gh", "glab"):
+            self.assertIn(client, help_text)
+        self._exec(
+            "sh",
+            "-ec",
+            """mkdir -p "$HOME/.local/bin"
+printf '%s\n' '#!/bin/sh' 'echo local-codex' > "$HOME/.local/bin/codex"
+chmod +x "$HOME/.local/bin/codex"
+fuw.py --install codex""",
+        )
+        self.assertEqual(
+            self._exec("bash", "-lc", "codex --version").stdout.strip(), "local-codex"
+        )
+        self._request(
+            method="POST",
+            body={
+                "name": "tool",
+                "stages": ["check"],
+                "jobs": [
+                    {"name": "version", "stage": "check", "script": ["codex --version"]}
+                ],
+            },
+        )
+        self._request("/tool/run", "POST")
+        deadline = time.monotonic() + 10
+        while (
+            self._request("/tool")["status"] == "RUNNING"
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.1)
+        self.assertEqual(
+            self._request("/tool/stages/check/jobs/version/result")["content"].strip(),
+            "local-codex",
+        )
 
     def test_git_completion_registered_in_login_shell(self):
         result = self._exec("bash", "-l", "-c", "complete -p git")
@@ -183,25 +164,6 @@ class ContainerIntegrationTest(unittest.TestCase):
             self.assertEqual(result.stderr, "")
         finally:
             self._exec("sudo", "-n", "mv", hidden, path)
-
-    def test_similar_pipeline_names_do_not_collide(self):
-        self._write_pipeline("demo-ai", ["sleep 5", "echo ai"])
-        self._write_pipeline("demo", ["sleep 5", "echo demo"])
-
-        self._interactive_run_and_detach("demo-ai")
-        self._interactive_run_and_detach("demo")
-
-        ai_status = self._exec("sandfab", "demo-ai", "status")
-        demo_status = self._exec("sandfab", "demo", "status")
-        self.assertIn("demo-ai\tRUNNING", ai_status.stdout)
-        self.assertIn("demo\tRUNNING", demo_status.stdout)
-
-        self._exec("sandfab", "demo-ai", "cancel")
-        self._exec("sandfab", "demo", "cancel")
-        ai_cancelled = self._exec("sandfab", "demo-ai", "status")
-        demo_cancelled = self._exec("sandfab", "demo", "status")
-        self.assertIn("demo-ai\tCANCELLED", ai_cancelled.stdout)
-        self.assertIn("demo\tCANCELLED", demo_cancelled.stdout)
 
 
 if __name__ == "__main__":
