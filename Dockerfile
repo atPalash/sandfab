@@ -89,16 +89,12 @@ RUN test -r /usr/share/bash-completion/completions/git \
 # Engine code, bundled tools, and example pipelines (read-only under /opt);
 # PYTHONPATH makes the package importable. Normalize permissions: source
 # files may carry restrictive host modes (0600), which the non-root sandfab
-# user could not read under --userns=keep-id. Make the tree world-readable;
-# drop copied bytecode.
+# user could not read under --userns=keep-id. Make the tree world-readable.
 COPY sandfab /opt/sandfab/sandfab
 COPY tools /opt/sandfab/tools
 COPY examples /opt/sandfab/examples
-COPY fuw.py /usr/local/bin/fuw.py
-RUN find /opt/sandfab/sandfab /opt/sandfab/tools \
-        -name __pycache__ -type d -prune -exec rm -rf {} + \
-    && chmod -R a+rX /opt/sandfab \
-    && chmod 0755 /usr/local/bin/fuw.py
+RUN chmod -R a+rX /opt/sandfab \
+    && install -m 0755 /opt/sandfab/tools/fuw.py /opt/sandfab/tools/issue.py /usr/local/bin/
 ENV PYTHONPATH=/opt/sandfab
 ENV PYTHONDONTWRITEBYTECODE=1
 

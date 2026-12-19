@@ -114,6 +114,7 @@ class ContainerIntegrationTest(unittest.TestCase):
         help_text = self._exec("bash", "-lc", "fuw.py --help").stdout
         for client in ("codex", "copilot", "claude", "kiro-cli", "gh", "glab"):
             self.assertIn(client, help_text)
+        self.assertIn("{fetch,pr}", self._exec("bash", "-lc", "issue.py --help").stdout)
         self._exec(
             "sh",
             "-ec",

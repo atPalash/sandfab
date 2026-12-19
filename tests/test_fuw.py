@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-WIZARD = Path(__file__).resolve().parents[1] / "fuw.py"
+WIZARD = Path(__file__).resolve().parents[1] / "tools" / "fuw.py"
 
 
 class WizardTest(unittest.TestCase):

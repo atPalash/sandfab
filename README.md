@@ -63,6 +63,8 @@ invocation. For example, to install Codex and GitHub CLI from the host, run
 podman compose exec sandfab fuw.py --install codex gh
 ```
 
+Run `issue.py --help` in the same terminal for the GitHub issue and pull request commands.
+
 Codex uses [device authentication](https://developers.openai.com/codex/auth/).
 Use the wizard's login prompt or run `codex login --device-auth` inside the
 container. Follow the URL and one-time code displayed in the terminal.
